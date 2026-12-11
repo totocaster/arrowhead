@@ -11,7 +11,10 @@ use tokio::task;
 use tracing::{debug, info};
 
 use crate::{
-    MetadataMap, NoteId, embeddings::EmbeddingPipeline, query::parse_query, sqlite::IndexDatabase,
+    MetadataMap, NoteId,
+    embeddings::{EmbeddingMatch, EmbeddingPipeline},
+    query::parse_query,
+    sqlite::IndexDatabase,
 };
 
 /// Unified search result payload spanning the different search modes.
@@ -470,9 +473,6 @@ impl SearchService {
         query: &str,
         limit: Option<usize>,
     ) -> Result<Vec<SearchResult>> {
-        const FTS_WEIGHT: f32 = 0.7;
-        const SEM_WEIGHT: f32 = 0.5;
-
         let query = query.trim();
         if query.is_empty() {
             bail!("empty search query");
@@ -543,6 +543,27 @@ impl SearchService {
             .await
             .context("fts portion of hybrid search failed")?;
 
+        let allowed = semantic_matches
+            .into_iter()
+            .filter(|item| allowed_semantic_ids.contains(&item.note_id));
+        let results = self.merge_hybrid_results(fts_results, allowed, limit)?;
+        info!(
+            query = query,
+            result_count = results.len(),
+            "hybrid search completed"
+        );
+        Ok(results)
+    }
+
+    fn merge_hybrid_results(
+        &self,
+        fts_results: Vec<SearchResult>,
+        semantic_matches: impl IntoIterator<Item = EmbeddingMatch>,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>> {
+        const FTS_WEIGHT: f32 = 0.7;
+        const SEM_WEIGHT: f32 = 0.5;
+
         #[derive(Default)]
         struct CombinedEntry {
             fts: Option<SearchResult>,
@@ -557,9 +578,6 @@ impl SearchService {
         }
 
         for item in semantic_matches {
-            if !allowed_semantic_ids.contains(&item.note_id) {
-                continue;
-            }
             let similarity = (1.0_f32 - item.distance).max(0.0_f32);
             if similarity <= 0.0 {
                 continue;
@@ -601,9 +619,6 @@ impl SearchService {
                 (Some(mut fts), semantic) => {
                     let semantic = semantic.unwrap_or(0.0);
                     let combined_score = FTS_WEIGHT * fts.score + SEM_WEIGHT * semantic;
-                    if semantic > 0.0 && combined_score < self.config.semantic_threshold {
-                        continue;
-                    }
                     let base_fts_score = fts.score;
                     fts.score = combined_score;
                     fts.reason = if semantic > 0.0 {
@@ -617,22 +632,20 @@ impl SearchService {
                 }
                 (None, Some(semantic)) => {
                     let combined_score = SEM_WEIGHT * semantic;
-                    if combined_score >= self.config.semantic_threshold {
-                        let metadata = metadata_map.get(&note_id).cloned().unwrap_or_default();
-                        let title = title_map.get(&note_id).cloned().unwrap_or(None);
-                        let relative_path = relative_path_map.get(&note_id).cloned();
-                        let preview = excerpt_map.remove(&note_id).unwrap_or(None);
-                        results.push(SearchResult {
-                            note_id,
-                            score: combined_score,
-                            bm25: f32::MAX,
-                            relative_path,
-                            preview,
-                            reason: Some(format!("Semantic similarity {semantic:.2}")),
-                            metadata,
-                            title,
-                        });
-                    }
+                    let metadata = metadata_map.get(&note_id).cloned().unwrap_or_default();
+                    let title = title_map.get(&note_id).cloned().unwrap_or(None);
+                    let relative_path = relative_path_map.get(&note_id).cloned();
+                    let preview = excerpt_map.remove(&note_id).unwrap_or(None);
+                    results.push(SearchResult {
+                        note_id,
+                        score: combined_score,
+                        bm25: f32::MAX,
+                        relative_path,
+                        preview,
+                        reason: Some(format!("Semantic similarity {semantic:.2}")),
+                        metadata,
+                        title,
+                    });
                 }
                 (None, None) => {}
             }
@@ -642,11 +655,6 @@ impl SearchService {
         if results.len() > limit {
             results.truncate(limit);
         }
-        info!(
-            query = query,
-            result_count = results.len(),
-            "hybrid search completed"
-        );
         Ok(results)
     }
 
@@ -938,6 +946,28 @@ mod tests {
             .iter()
             .map(|result| result.note_id.as_str())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn hybrid_weights_rank_matches_without_applying_the_similarity_cutoff_twice() -> Result<()>
+    {
+        let (_vault, service) =
+            indexed_temp_vault(&[note("Camera", "camera"), note("Film", "photography")]).await;
+        let fts = service.search_fts("camera", None).await?;
+        assert_eq!(result_ids(&fts), ["Camera"]);
+        let semantic = [
+            EmbeddingMatch {
+                note_id: "Camera".into(),
+                distance: 0.55,
+            },
+            EmbeddingMatch {
+                note_id: "Film".into(),
+                distance: 0.60,
+            },
+        ];
+        let results = service.merge_hybrid_results(fts, semantic, 2)?;
+        assert_eq!(result_ids(&results), ["Camera", "Film"]);
+        Ok(())
     }
 
     #[tokio::test]
