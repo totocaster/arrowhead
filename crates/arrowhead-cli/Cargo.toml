@@ -28,6 +28,7 @@ directories.workspace = true
 
 # Configuration
 toml.workspace = true
+tempfile = "3.8"
 
 # Serialization
 serde.workspace = true
@@ -61,5 +62,4 @@ default = ["ui"]
 ui = ["indicatif", "colored"]
 
 [dev-dependencies]
-tempfile = "3.8"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

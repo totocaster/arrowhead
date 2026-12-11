@@ -22,12 +22,12 @@ use tokio::{
     signal,
     time::{Instant, sleep},
 };
-use tracing::{info, warn};
+use tracing::warn;
 
-use super::CommandContext;
+use super::{CommandContext, workspace::WorkspaceUpdate};
 use crate::autostart::{
-    AUTOSTART_DIR, AutoStartManager, AutoStartProvider, AutoStartStatus, MANIFEST_FILE,
-    prompt_yes_no,
+    AUTOSTART_DIR, AutoStartManager, AutoStartManifest, AutoStartProvider, AutoStartStatus,
+    MANIFEST_FILE, prompt_yes_no,
 };
 use crate::config::{DaemonConfig, DaemonStatusSummary};
 
@@ -111,7 +111,7 @@ pub enum IndexAutostartAction {
 pub struct InitOptions {
     pub force: bool,
     pub no_start: bool,
-    pub fts_only: bool,
+    pub model_override: bool,
 }
 
 /// Execute the index command.
@@ -128,7 +128,11 @@ pub async fn run(ctx: &mut CommandContext, command: &IndexCommand) -> Result<()>
 }
 
 /// Prepare the vault for indexing, install auto-start (when desired), and optionally launch the indexer.
-pub(crate) async fn initialise_vault(ctx: &mut CommandContext, options: InitOptions) -> Result<()> {
+pub(super) async fn initialise_vault(
+    ctx: &mut CommandContext,
+    options: InitOptions,
+    workspace_update: Option<WorkspaceUpdate>,
+) -> Result<()> {
     let vault_path = resolve_vault_path(ctx)?;
     if !vault_path.exists() {
         bail!(
@@ -156,19 +160,28 @@ pub(crate) async fn initialise_vault(ctx: &mut CommandContext, options: InitOpti
         );
     }
 
+    let previous = if options.force {
+        stop_for_maintenance(&paths).await?
+    } else {
+        None
+    };
+    if !options.model_override {
+        if let Some(status) = &previous {
+            ctx.config.embedding_model = maintenance_model(status)?;
+        }
+    }
+    if let Some(update) = workspace_update {
+        update.persist()?;
+    }
     if options.force {
         cleanup_auto_start(&paths)?;
-        cleanup_arrowhead_dirs(&paths)?;
+        remove_generated_index_files(&paths)?;
     }
 
     ensure_runtime_dirs(&vault, &paths)?;
     println!("initialising arrowhead indexer…");
 
     ctx.config.vault = Some(vault.paths().root.clone());
-    if options.fts_only {
-        ctx.config.embedding_model = None;
-        info!("configured vault for full-text search only");
-    }
 
     let manager = AutoStartManager::detect(paths.autostart_manifest_path.clone());
     let mut manifest = match manager.as_ref() {
@@ -247,36 +260,20 @@ pub(crate) async fn initialise_vault(ctx: &mut CommandContext, options: InitOpti
     ctx.config.daemon.auto_start_enabled = auto_start_preference;
 
     let launched_at = Utc::now();
-    let mut pid: Option<u32> = None;
-    if let (Some(manager), Some(manifest)) = (&manager, manifest.as_ref()) {
-        match manager.start_unit(manifest) {
-            Ok(reported_pid) => {
-                pid = reported_pid;
-            }
-            Err(err) => {
-                println!(
-                    "failed to start auto-start manager ({err}); falling back to direct spawn"
-                );
-            }
-        }
-    }
+    let pid = start_indexer(
+        ctx,
+        &paths,
+        &vault_path,
+        manager.as_ref().zip(manifest.as_ref()),
+    )?;
 
-    if pid.is_none() {
-        let spawned_pid =
-            launch_daemon_process(&vault_path, ctx.config.embedding_model.as_deref())?;
-        pid = Some(spawned_pid);
-        if ctx.config.daemon.auto_start_enabled.is_none() {
-            ctx.config.daemon.auto_start_enabled = Some(false);
-        }
+    let mut startup = wait_for_startup(&paths, launched_at, STARTUP_TIMEOUT).await?;
+    if previous.is_some() {
+        let status = wait_for_idle(&paths)
+            .await
+            .context("could not verify indexer restart after reinitialisation")?;
+        startup = StartupWaitOutcome::Ready(Some(status));
     }
-
-    if let Some(actual_pid) = pid {
-        write_pid_file(&paths.pid_path, actual_pid)?;
-    } else {
-        remove_pid_file(&paths.pid_path)?;
-    }
-
-    let startup = wait_for_startup(&paths, launched_at, STARTUP_TIMEOUT).await?;
     let status = startup.status().cloned();
     update_config_with_status(ctx, &paths, status.clone())?;
     print_start_result(
@@ -287,6 +284,35 @@ pub(crate) async fn initialise_vault(ctx: &mut CommandContext, options: InitOpti
     );
 
     Ok(())
+}
+
+fn start_indexer(
+    ctx: &mut CommandContext,
+    paths: &DaemonPaths,
+    vault_path: &Path,
+    service: Option<(&AutoStartManager, &AutoStartManifest)>,
+) -> Result<Option<u32>> {
+    if let Some((manager, manifest)) = service {
+        match manager.start_unit(manifest) {
+            Ok(pid) => {
+                ctx.config.daemon.auto_start_enabled = Some(true);
+                // A supervisor can accept a launch without returning its PID.
+                if let Some(pid) = pid {
+                    write_pid_file(&paths.pid_path, pid)?;
+                } else {
+                    remove_pid_file(&paths.pid_path)?;
+                }
+                return Ok(pid);
+            }
+            Err(err) => {
+                println!("failed to start auto-start service ({err}), falling back to direct spawn")
+            }
+        }
+    }
+    let pid = launch_daemon_process(vault_path, ctx.config.embedding_model.as_deref())?;
+    ctx.config.daemon.auto_start_enabled.get_or_insert(false);
+    write_pid_file(&paths.pid_path, pid)?;
+    Ok(Some(pid))
 }
 
 async fn handle_start(ctx: &mut CommandContext, args: &IndexStartArgs) -> Result<()> {
@@ -304,38 +330,17 @@ async fn handle_start(ctx: &mut CommandContext, args: &IndexStartArgs) -> Result
 
     let manager = AutoStartManager::detect(paths.autostart_manifest_path.clone());
     let launched_at = Utc::now();
-    let mut pid: Option<u32> = None;
-
-    if let Some(manager) = &manager {
-        if let Some(manifest) = manager.load_manifest()? {
-            match manager.start_unit(&manifest) {
-                Ok(reported_pid) => {
-                    pid = reported_pid;
-                    ctx.config.daemon.auto_start_enabled = Some(true);
-                }
-                Err(err) => {
-                    println!(
-                        "failed to start auto-start service ({err}); falling back to direct spawn"
-                    );
-                }
-            }
-        }
-    }
-
-    if pid.is_none() {
-        let spawned_pid =
-            launch_daemon_process(&vault_path, ctx.config.embedding_model.as_deref())?;
-        pid = Some(spawned_pid);
-        if ctx.config.daemon.auto_start_enabled.is_none() {
-            ctx.config.daemon.auto_start_enabled = Some(false);
-        }
-    }
-
-    if let Some(actual_pid) = pid {
-        write_pid_file(&paths.pid_path, actual_pid)?;
-    } else {
-        remove_pid_file(&paths.pid_path)?;
-    }
+    let manifest = manager
+        .as_ref()
+        .map(AutoStartManager::load_manifest)
+        .transpose()?
+        .flatten();
+    let pid = start_indexer(
+        ctx,
+        &paths,
+        &vault_path,
+        manager.as_ref().zip(manifest.as_ref()),
+    )?;
 
     let status = if args.no_wait {
         None
@@ -531,38 +536,109 @@ async fn handle_autostart(ctx: &mut CommandContext, command: &IndexAutostartComm
     Ok(())
 }
 
+// A shutdown acknowledgement closes the control socket before in-flight work
+// has necessarily finished. Wait for a live, idle indexer before stopping it.
+async fn wait_for_idle(paths: &DaemonPaths) -> Result<DaemonStatus> {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let response =
+                send_control_request(&paths.socket_path, ControlRequest::StatusSnapshot).await?;
+            let ControlResponse::Status { status } = response else {
+                bail!("unexpected indexer status response: {response:?}");
+            };
+            if status.log_path != paths.log_path {
+                bail!("control socket belongs to a different vault");
+            }
+            if status.activity.state == ActivityState::Idle
+                && status
+                    .indexing
+                    .as_ref()
+                    .is_none_or(|state| state.initial_pass_complete)
+            {
+                return Ok(status);
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("timed out waiting for the vault indexer to finish indexing")?
+}
+
+pub(super) async fn stop_for_maintenance(paths: &DaemonPaths) -> Result<Option<DaemonStatus>> {
+    for path in [
+        &paths.arrowhead_dir,
+        &paths.daemon_dir,
+        &paths.autostart_dir,
+        &paths.autostart_manifest_path,
+        &paths.arrowhead_dir.join("index.db"),
+        &paths.socket_path,
+        &paths.arrowhead_dir.join("logs"),
+    ] {
+        if path.is_symlink() {
+            bail!(
+                "refusing vault maintenance through symbolic link {}",
+                path.display()
+            );
+        }
+    }
+    if !paths.socket_path.try_exists()? {
+        return Ok(None);
+    }
+    let status = match wait_for_idle(paths).await {
+        Ok(status) => status,
+        Err(err)
+            if err.downcast_ref::<io::Error>().is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                )
+            }) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+    let response = send_control_request(&paths.socket_path, ControlRequest::Shutdown).await?;
+    if !matches!(response, ControlResponse::ShutdownAck) {
+        bail!("unexpected response to indexer shutdown: {response:?}");
+    }
+    wait_for_socket_removal(&paths.socket_path, SHUTDOWN_TIMEOUT).await?;
+    remove_pid_file(&paths.pid_path)?;
+    Ok(Some(status))
+}
+
+fn maintenance_model(previous: &DaemonStatus) -> Result<Option<String>> {
+    let indexing = previous.indexing.as_ref().context(
+        "the previous daemon did not report its embedding model. The daemon is stopped. Restart it with the original vault configuration"
+    )?;
+    Ok(indexing.embedding_model.clone())
+}
+
+pub(super) async fn resume_after_maintenance(
+    ctx: &mut CommandContext,
+    paths: &DaemonPaths,
+    previous: DaemonStatus,
+) -> Result<()> {
+    ctx.config.embedding_model = maintenance_model(&previous)?;
+    handle_start(ctx, &IndexStartArgs { no_wait: false })
+        .await
+        .context(
+            "failed to restart the indexer after workspace changes; run `arrowhead index start`",
+        )?;
+    let status = wait_for_idle(paths).await.context(
+        "could not verify indexer restart after workspace changes; check `arrowhead index status`",
+    )?;
+    update_config_with_status(ctx, paths, Some(status))
+}
+
 /// Remove Arrowhead caches and reset daemon configuration.
 pub(crate) async fn handle_reset(ctx: &mut CommandContext) -> Result<()> {
     let vault_path = resolve_vault_path(ctx)?;
     let (_vault, paths) = load_vault_environment(&vault_path)?;
 
-    if paths.socket_path.exists() {
-        match send_control_request(&paths.socket_path, ControlRequest::Shutdown).await {
-            Ok(ControlResponse::ShutdownAck) => {
-                wait_for_socket_removal(&paths.socket_path, SHUTDOWN_TIMEOUT).await?;
-                println!("shutdown signal sent to arrowhead indexer");
-            }
-            Ok(ControlResponse::Error { message }) => {
-                bail!("indexer reported an error during shutdown: {message}");
-            }
-            Ok(other) => {
-                bail!("unexpected response from indexer: {other:?}");
-            }
-            Err(err) => {
-                if paths.socket_path.exists() {
-                    println!("failed to contact arrowhead indexer ({err}); continuing with reset");
-                }
-            }
-        }
-    }
-
-    if let Some(pid) = read_pid_file(&paths.pid_path)? {
-        println!("removed PID file for process {pid}");
-    }
-    remove_pid_file(&paths.pid_path)?;
-
+    stop_for_maintenance(&paths).await?;
     cleanup_auto_start(&paths)?;
-    cleanup_arrowhead_dirs(&paths)?;
+    remove_generated_index_files(&paths)?;
 
     ctx.config.daemon = DaemonConfig::default();
     ctx.persist()?;
@@ -713,10 +789,38 @@ fn cleanup_auto_start(paths: &DaemonPaths) -> Result<()> {
     Ok(())
 }
 
-fn cleanup_arrowhead_dirs(paths: &DaemonPaths) -> Result<()> {
-    if paths.arrowhead_dir.exists() {
-        fs::remove_dir_all(&paths.arrowhead_dir)
-            .with_context(|| format!("failed to remove {}", paths.arrowhead_dir.display()))?
+fn remove_generated_index_files(paths: &DaemonPaths) -> Result<()> {
+    for path in [
+        &paths.pid_path,
+        &paths.socket_path,
+        &paths.status_path,
+        &paths.status_path.with_extension("tmp"),
+        &paths.log_path,
+        &paths.arrowhead_dir.join("index.db"),
+        &paths.arrowhead_dir.join("index.db-wal"),
+        &paths.arrowhead_dir.join("index.db-shm"),
+        &paths.arrowhead_dir.join("index.db-journal"),
+    ] {
+        if let Err(err) = fs::remove_file(path) {
+            if err.kind() != io::ErrorKind::NotFound {
+                return Err(err).with_context(|| format!("failed to remove {}", path.display()));
+            }
+        }
+    }
+    for dir in [
+        &paths.autostart_dir,
+        &paths.daemon_dir,
+        &paths.arrowhead_dir.join("logs"),
+        &paths.arrowhead_dir,
+    ] {
+        if let Err(err) = fs::remove_dir(dir) {
+            if !matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) {
+                return Err(err).with_context(|| format!("failed to remove {}", dir.display()));
+            }
+        }
     }
     Ok(())
 }
@@ -1139,6 +1243,21 @@ mod tests {
     use chrono::Utc;
     use tempfile::TempDir;
 
+    #[test]
+    fn maintenance_preserves_the_live_model_and_never_guesses_for_older_daemons() -> Result<()> {
+        let mut status = DaemonStatus::new("daemon.log");
+        assert!(maintenance_model(&status).is_err());
+        for model in [None, Some("good".to_owned())] {
+            status.indexing = Some(arrowhead_core::status::IndexingStatus {
+                embedding_model: model.clone(),
+                initial_pass_complete: true,
+            });
+            let snapshot = serde_json::from_slice(&serde_json::to_vec(&status)?)?;
+            assert_eq!(maintenance_model(&snapshot)?, model);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn fetch_status_falls_back_to_file() {
         let dir = TempDir::new().expect("temp vault");
@@ -1282,8 +1401,9 @@ mod tests {
             InitOptions {
                 force: false,
                 no_start: true,
-                fts_only: false,
+                model_override: false,
             },
+            None,
         )
         .await
         .expect("init succeeds");

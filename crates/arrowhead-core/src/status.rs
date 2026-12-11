@@ -33,6 +33,15 @@ impl StatusFrame {
     }
 }
 
+/// Indexing state for this daemon process, independent of an individual request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IndexingStatus {
+    /// Configured model, or None when this daemon was started in FTS-only mode.
+    pub embedding_model: Option<String>,
+    /// True once the initial full pass has finished.
+    pub initial_pass_complete: bool,
+}
+
 /// Persisted snapshot of the daemon's health and recent activity.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DaemonStatus {
@@ -45,6 +54,9 @@ pub struct DaemonStatus {
     pub indexed_notes: u64,
     /// Number of notes that encountered errors during the latest runs.
     pub error_notes: u64,
+    /// Absent on daemons that predate per-vault maintenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexing: Option<IndexingStatus>,
     /// Current activity being performed by the daemon.
     pub activity: ActivityStatus,
     /// Progress of any long-running downloads (e.g., embedding models).
@@ -65,6 +77,7 @@ impl DaemonStatus {
             updated_at: Utc::now(),
             indexed_notes: 0,
             error_notes: 0,
+            indexing: None,
             activity: ActivityStatus::idle(),
             downloads: Vec::new(),
             issues: Vec::new(),

@@ -1,22 +1,17 @@
 //! `arrowhead init` command implementation.
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{fs, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
 
 use arrowhead_core::{
-    Vault, VaultConfig,
-    embeddings::EmbeddingPreset,
-    workspace::{WORKSPACE_CONFIG_FILE, WorkspaceFile, write_workspace_file},
+    Vault, VaultConfig, embeddings::EmbeddingPreset, workspace::WORKSPACE_CONFIG_FILE,
 };
 use tracing::{info, warn};
 
 use crate::commands::index::{self, InitOptions};
-use crate::commands::paths::{relative_path_string, resolve_relative_path};
+use crate::commands::workspace::{self, WorkspaceSetCommand};
 
 use super::CommandContext;
 
@@ -29,7 +24,7 @@ pub struct InitCommand {
     /// Embedding model identifier to store in the config.
     #[arg(long, value_name = "MODEL")]
     pub embeddings: Option<String>,
-    /// Overwrite existing configuration and directories if present.
+    /// Rebuild the index and update the supplied workspace settings.
     #[arg(long)]
     pub force: bool,
     /// Prepare the vault without starting the daemon (used for advanced setups).
@@ -74,29 +69,33 @@ pub async fn run(ctx: &mut CommandContext, command: &InitCommand) -> Result<()> 
         }
     }
 
-    let mut vault_config = VaultConfig::new(vault_path.clone());
-    if let Some(attachments) = &command.attachments_dir {
-        let relative = resolve_relative_path(&vault_path, attachments)?;
-        vault_config.attachments_dir = Some(relative);
-    }
-
-    let obsidian_dir = vault_path.join(".obsidian");
-    let workspace_config = if !obsidian_dir.exists() {
-        let config = build_workspace_file_from_command(command, &vault_path)?;
-        let arrowhead_dir = vault_config.resolve_arrowhead_dir();
-        prepare_generic_workspace(&arrowhead_dir, command, &config)?;
-        Some(config)
-    } else {
-        if command.has_workspace_overrides() {
-            warn!(
-                obsidian = %obsidian_dir.display(),
-                "Obsidian workspace detected; ignoring generic workspace flags"
-            );
+    let vault = Vault::new(VaultConfig::new(vault_path.clone()))?;
+    let overrides = WorkspaceSetCommand {
+        attachments_dir: command.attachments_dir.clone(),
+        ignored_folders: command.ignored_folders.clone(),
+        daily_note_format: command.daily_note_format.clone(),
+        link_style: command.link_style.clone(),
+        ..Default::default()
+    };
+    let workspace_update = if vault_path.join(".obsidian").exists() {
+        if overrides.has_mutations() {
+            warn!("Obsidian workspace detected; ignoring generic workspace flags");
         }
         None
+    } else {
+        let path = vault.paths().arrowhead_dir.join(WORKSPACE_CONFIG_FILE);
+        if path.exists() && overrides.has_mutations() && !command.force {
+            bail!(
+                "workspace config {} already exists; re-run with --force to update it",
+                path.display()
+            );
+        }
+        if path.exists() && !overrides.has_mutations() {
+            None
+        } else {
+            workspace::stage_update(&vault_path, &overrides)?
+        }
     };
-
-    let vault = Vault::new(vault_config)?;
 
     let logs_dir = vault.paths().logs_dir();
     let _logging_guard = crate::logging::scoped_file_logging(&logs_dir, ctx.verbosity())?;
@@ -123,114 +122,14 @@ pub async fn run(ctx: &mut CommandContext, command: &InitCommand) -> Result<()> 
         InitOptions {
             force: command.force,
             no_start: command.no_start,
-            fts_only: command.fts_only,
+            model_override: command.fts_only || command.embeddings.is_some(),
         },
+        workspace_update,
     )
     .await?;
 
-    if let Some(config) = &workspace_config {
-        if command.force {
-            let workspace_path = vault.paths().arrowhead_dir.join(WORKSPACE_CONFIG_FILE);
-            write_workspace_file(&workspace_path, config)?;
-            info!(
-                path = %workspace_path.display(),
-                "restored Arrowhead workspace config after cleanup"
-            );
-        }
-    }
-
     info!("initialisation complete");
-
     Ok(())
-}
-
-fn prepare_generic_workspace(
-    arrowhead_dir: &Path,
-    command: &InitCommand,
-    config: &WorkspaceFile,
-) -> Result<()> {
-    fs::create_dir_all(arrowhead_dir).with_context(|| {
-        format!(
-            "failed to create Arrowhead directory {}",
-            arrowhead_dir.display()
-        )
-    })?;
-
-    let workspace_path = arrowhead_dir.join(WORKSPACE_CONFIG_FILE);
-    let workspace_exists = workspace_path.exists();
-
-    if workspace_exists && command.has_workspace_overrides() && !command.force {
-        bail!(
-            "workspace config {} already exists; re-run with --force to overwrite it",
-            workspace_path.display()
-        );
-    }
-
-    let should_write = !workspace_exists || command.force || command.has_workspace_overrides();
-    if should_write {
-        write_workspace_file(&workspace_path, config)?;
-        info!(
-            path = %workspace_path.display(),
-            overwrite = workspace_exists,
-            "configured Arrowhead workspace"
-        );
-    }
-
-    Ok(())
-}
-
-fn build_workspace_file_from_command(
-    command: &InitCommand,
-    vault_root: &Path,
-) -> Result<WorkspaceFile> {
-    let mut file = WorkspaceFile::default();
-
-    if let Some(dir) = &command.attachments_dir {
-        file.attachments_dir = Some(relative_path_string(vault_root, dir)?);
-    }
-
-    if !command.ignored_folders.is_empty() {
-        let mut ignored = Vec::new();
-        for ignore in &command.ignored_folders {
-            ignored.push(relative_path_string(vault_root, ignore)?);
-        }
-        ignored.sort();
-        ignored.dedup();
-        file.ignored_folders = ignored;
-    }
-
-    file.daily_note_format = normalise_optional_string(&command.daily_note_format);
-    file.link_style = normalise_optional_string(&command.link_style);
-
-    Ok(file)
-}
-
-fn normalise_optional_string(value: &Option<String>) -> Option<String> {
-    value.as_ref().and_then(|raw| {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        }
-    })
-}
-
-impl InitCommand {
-    fn has_workspace_overrides(&self) -> bool {
-        self.attachments_dir.is_some()
-            || !self.ignored_folders.is_empty()
-            || self
-                .daily_note_format
-                .as_ref()
-                .map(|value| !value.trim().is_empty())
-                .unwrap_or(false)
-            || self
-                .link_style
-                .as_ref()
-                .map(|value| !value.trim().is_empty())
-                .unwrap_or(false)
-    }
 }
 
 #[cfg(test)]

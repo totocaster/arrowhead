@@ -246,6 +246,10 @@ impl DaemonRuntime {
         let logging_guard = crate::logging::init_logging(&config.log_path)?;
 
         let mut status_snapshot = DaemonStatus::new(config.log_path.clone());
+        status_snapshot.indexing = Some(arrowhead_core::status::IndexingStatus {
+            embedding_model: config.embedding_model.clone(),
+            initial_pass_complete: false,
+        });
         status_snapshot.activity = ActivityStatus::running(ActivityState::Starting, None, 0);
         status_snapshot.activity.description = Some("starting arrowhead daemon".to_string());
         status_snapshot.save_to_path(&config.status_path)?;
@@ -444,6 +448,9 @@ impl DaemonRuntime {
         let indexed_notes =
             initial_indexed_note_count(self.config.database.note_count(), stats.total_notes);
         self.persist_status(|status| {
+            if let Some(indexing) = &mut status.indexing {
+                indexing.initial_pass_complete = true;
+            }
             status.indexed_notes = indexed_notes;
             update_index_error_issue(status, stats.errors);
             status.activity = ActivityStatus::idle();
