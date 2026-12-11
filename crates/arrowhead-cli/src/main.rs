@@ -96,8 +96,12 @@ async fn main() -> Result<()> {
     validate_cli(&cli)?;
 
     let mut config = AppConfig::load(cli.config.clone())?;
-    if let Some(vault) = cli.vault.clone() {
-        config.vault = Some(vault);
+    let requested = match &cli.command {
+        Some(Commands::Init(init)) => init.vault.as_ref().or(cli.vault.as_ref()),
+        _ => cli.vault.as_ref(),
+    };
+    if let Some(vault) = requested {
+        config.select_vault(vault)?;
     }
 
     let mut ctx = CommandContext::new(config, cli.config.clone(), cli.verbose);

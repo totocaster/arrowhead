@@ -1,6 +1,10 @@
 //! CLI configuration loading and persistence.
 
-use std::{fs, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use arrowhead_core::status::ActivityState;
@@ -19,6 +23,9 @@ pub struct AppConfig {
     /// Daemon configuration and cached status.
     #[serde(default, skip_serializing_if = "DaemonConfig::is_empty")]
     pub daemon: DaemonConfig,
+    /// Settings of inactive vaults, keyed by their canonical roots.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) other_vaults: BTreeMap<PathBuf, SavedVaultSettings>,
     /// MCP HTTP server configuration.
     #[serde(default, skip_serializing_if = "McpHttpConfig::is_empty")]
     pub mcp: McpHttpConfig,
@@ -31,11 +38,49 @@ impl Default for AppConfig {
             embedding_model: Some("fast".to_string()),
             daemon: DaemonConfig::default(),
             mcp: McpHttpConfig::default(),
+            other_vaults: BTreeMap::new(),
         }
     }
 }
 
+/// An existing profile with no model means FTS-only. A new vault uses the default model.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct SavedVaultSettings {
+    embedding_model: Option<String>,
+    auto_start_enabled: Option<bool>,
+}
+
+fn vault_key(root: &Path) -> Result<PathBuf> {
+    // A previous vault may be unmounted, or init --force may be creating this one.
+    Ok(fs::canonicalize(root).or_else(|_| std::path::absolute(root))?)
+}
+
 impl AppConfig {
+    /// Keep the active settings in the legacy fields so old single-vault configs still work.
+    pub fn select_vault(&mut self, root: &Path) -> Result<()> {
+        let selected = vault_key(root)?;
+        if let Some(previous) = self.vault.as_deref().map(vault_key).transpose()? {
+            if previous != selected {
+                self.other_vaults.insert(
+                    previous,
+                    SavedVaultSettings {
+                        embedding_model: self.embedding_model.take(),
+                        auto_start_enabled: self.daemon.auto_start_enabled,
+                    },
+                );
+                self.daemon = DaemonConfig::default();
+                if let Some(settings) = self.other_vaults.remove(&selected) {
+                    self.embedding_model = settings.embedding_model;
+                    self.daemon.auto_start_enabled = settings.auto_start_enabled;
+                } else {
+                    self.embedding_model = Self::default().embedding_model;
+                }
+            }
+        }
+        self.vault = Some(selected);
+        Ok(())
+    }
+
     /// Load the configuration file from disk, returning defaults if missing.
     pub fn load(path_override: Option<PathBuf>) -> Result<Self> {
         let path = path_override.unwrap_or_else(default_config_path);
@@ -74,10 +119,10 @@ impl AppConfig {
 /// Configuration persisted for the Arrowhead daemon.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct DaemonConfig {
-    /// Optional override for the control socket path.
+    /// Cached control socket path for the active vault.
     #[serde(default)]
     pub socket_path: Option<PathBuf>,
-    /// Optional override for the status file location.
+    /// Cached status file location for the active vault.
     #[serde(default)]
     pub status_path: Option<PathBuf>,
     /// Whether auto-start was approved by the user (None = unspecified).

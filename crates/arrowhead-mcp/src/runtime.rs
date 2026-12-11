@@ -106,38 +106,20 @@ impl McpRuntime {
         vault.ensure_arrowhead_dirs()?;
 
         let db_path = vault.paths().arrowhead_dir.join("index.db");
-        let database = Arc::new(IndexDatabase::open(&db_path)?);
+        let database = Arc::new(IndexDatabase::open_for_client(&db_path)?);
         let graph = GraphService::new(Arc::clone(&database));
         let metrics = MetricsService::new(Arc::clone(&database));
         let metrics_mutation =
             MetricsMutationService::new(Arc::clone(&vault), Arc::clone(&database));
 
-        let embedding_model = options.embedding_model.as_ref().and_then(|value| {
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        });
-
-        let embeddings = if let Some(model_id) = embedding_model {
-            let pipeline =
-                EmbeddingPipeline::initialise(vault.as_ref(), Arc::clone(&database), &model_id)
-                    .await
-                    .with_context(|| {
-                        format!("failed to prepare embedding pipeline '{model_id}'")
-                    })?;
-            Some(Arc::new(pipeline))
-        } else {
-            None
-        };
-        let semantic_enabled = embeddings.is_some();
-        let search = SearchService::new(
+        let embeddings = EmbeddingPipeline::attach_optional(
+            &vault,
             Arc::clone(&database),
-            SearchConfig::default(),
-            embeddings.clone(),
-        );
+            options.embedding_model.as_deref(),
+        )
+        .await;
+        let semantic_enabled = embeddings.is_some();
+        let search = SearchService::new(Arc::clone(&database), SearchConfig::default(), embeddings);
         let context =
             ContextService::new(Arc::clone(&vault), Arc::clone(&database), search.clone());
 
@@ -1076,5 +1058,47 @@ impl DaemonClient {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrowhead_core::embeddings::{EmbeddingDescriptor, EmbeddingRecord, EmbeddingStore};
+    use arrowhead_core::metadata::MetadataExtraction;
+
+    #[tokio::test]
+    async fn missing_or_mismatched_vectors_leave_fts_available_and_index_intact() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let data = root.join(".arrowhead");
+        fs::create_dir(&data)?;
+        // Fail any attempt to load or download a model in this test.
+        fs::write(data.join("models"), "")?;
+        let options =
+            RuntimeOptions::new(root.to_path_buf()).with_embedding_model(Some("fast".to_string()));
+        let runtime = McpRuntime::initialise(options.clone()).await?;
+        assert!(!runtime.semantic_search_enabled());
+        let database = Arc::clone(runtime.database());
+        let descriptor = EmbeddingDescriptor::resolve("good")?;
+        let (writer, _) = EmbeddingStore::bootstrap(Arc::clone(&database), &descriptor).await?;
+        let timestamp = Utc::now();
+        let note = NoteRecord::new("one", "one.md", timestamp, "walnut".to_string());
+        database.upsert_note(&note, &MetadataExtraction::default(), &[], timestamp)?;
+        let vector = vec![1.0; descriptor.dimension()];
+        writer
+            .upsert_embeddings(&[EmbeddingRecord {
+                note_id: "one".into(),
+                indexed_at: timestamp,
+                vector: vector.clone(),
+            }])
+            .await?;
+
+        let runtime = McpRuntime::initialise(options).await?;
+        assert!(!runtime.semantic_search_enabled());
+        let hits = runtime.search_service().search_fts("walnut", None).await?;
+        assert_eq!(hits[0].note_id, "one");
+        assert_eq!(writer.vector_for_note("one").await?, Some(vector));
+        Ok(())
     }
 }

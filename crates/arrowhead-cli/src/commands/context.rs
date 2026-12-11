@@ -6,7 +6,6 @@ use anyhow::{Context, Result};
 use chrono::{Duration, NaiveDate, Utc};
 use clap::{Args, Subcommand};
 use serde_json::to_string_pretty;
-use tracing::warn;
 
 use super::CommandContext;
 use crate::logging;
@@ -207,7 +206,7 @@ pub async fn run(ctx: &CommandContext, command: &ContextCommand) -> Result<()> {
     let logs_dir = vault.paths().logs_dir();
     let _logging_guard = logging::scoped_file_logging(&logs_dir, ctx.verbosity())?;
 
-    let database = Arc::new(IndexDatabase::open(
+    let database = Arc::new(IndexDatabase::open_for_client(
         vault.paths().arrowhead_dir.join("index.db"),
     )?);
     let semantic_mode = match &command.action {
@@ -317,28 +316,12 @@ pub(crate) async fn build_context_service(
     let embeddings = match semantic_mode {
         SemanticContextMode::Disabled => None,
         SemanticContextMode::Preferred => {
-            let selected_model = ctx
-                .config
-                .embedding_model
-                .clone()
-                .unwrap_or_else(|| "fast".to_string());
-            match EmbeddingPipeline::initialise(
-                vault.as_ref(),
+            EmbeddingPipeline::attach_optional(
+                &vault,
                 Arc::clone(&database),
-                &selected_model,
+                ctx.config.embedding_model.as_deref(),
             )
             .await
-            {
-                Ok(pipeline) => Some(Arc::new(pipeline)),
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        model = %selected_model,
-                        "semantic context unavailable; continuing without embeddings"
-                    );
-                    None
-                }
-            }
         }
     };
     let search = SearchService::new(Arc::clone(&database), SearchConfig::default(), embeddings);

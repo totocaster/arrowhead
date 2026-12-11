@@ -63,10 +63,19 @@ pub async fn run(ctx: &CommandContext, command: &SearchCommand) -> Result<()> {
         .clone()
         .context("no vault configured. Provide --vault or run `arrowhead init`.")?;
 
-    let vault = Arc::new(Vault::new(VaultConfig::new(vault_path.clone()))?);
-    vault.ensure_arrowhead_dirs()?;
+    let vault = Vault::new(VaultConfig::new(vault_path))?;
+    let selected_model = match &command.mode {
+        SearchMode::Fts(_) => None,
+        SearchMode::Semantic(_) | SearchMode::Hybrid(_) => Some(
+            ctx.config
+                .embedding_model
+                .as_deref()
+                .context("embeddings are disabled for this vault; use search fts")?,
+        ),
+    };
+    let status = ensure_daemon_ready(&vault).await?;
     let db_path = vault.paths().arrowhead_dir.join("index.db");
-    let database = Arc::new(IndexDatabase::open(&db_path)?);
+    let database = Arc::new(IndexDatabase::open_for_client(&db_path)?);
 
     let logs_dir = vault.paths().logs_dir();
 
@@ -78,26 +87,13 @@ pub async fn run(ctx: &CommandContext, command: &SearchCommand) -> Result<()> {
         None
     };
 
-    let selected_model = ctx
-        .config
-        .embedding_model
-        .clone()
-        .unwrap_or_else(|| "fast".to_string());
-    let embeddings = match &command.mode {
-        SearchMode::Fts(_) => None,
-        _ => {
-            let pipeline = EmbeddingPipeline::initialise(
-                vault.as_ref(),
-                Arc::clone(&database),
-                &selected_model,
-            )
-            .await
-            .with_context(|| format!("failed to prepare embedding pipeline `{selected_model}`"))?;
-            Some(Arc::new(pipeline))
-        }
+    let embeddings = match selected_model {
+        Some(model) => Some(Arc::new(
+            EmbeddingPipeline::attach(&vault, Arc::clone(&database), model).await?,
+        )),
+        None => None,
     };
 
-    let status = ensure_daemon_ready(ctx, vault.as_ref()).await?;
     if status.indexed_notes == 0 {
         info!("daemon status reports zero indexed notes; search results may be incomplete");
     }
@@ -108,55 +104,31 @@ pub async fn run(ctx: &CommandContext, command: &SearchCommand) -> Result<()> {
         );
     }
 
-    let service = SearchService::new(database, SearchConfig::default(), embeddings.clone());
+    let service = SearchService::new(database, SearchConfig::default(), embeddings);
 
     match &command.mode {
         SearchMode::Fts(args) => {
             info!(query = args.query.as_str(), limit = ?args.limit, "executing FTS search");
             let results = execute_fts_search(&service, args).await?;
-            render_results(
-                &results,
-                args.json,
-                args.include_paths,
-                args.format,
-                vault.as_ref(),
-            )?;
+            render_results(&results, args.json, args.include_paths, args.format, &vault)?;
             Ok(())
         }
         SearchMode::Semantic(args) => {
-            let _ = embeddings
-                .as_ref()
-                .expect("embedding pipeline required for semantic search");
             info!(query = args.query.as_str(), limit = ?args.limit, "executing semantic search");
             let results = service
                 .search_semantic(&args.query, args.limit)
                 .await
                 .context("failed to execute semantic search")?;
-            render_results(
-                &results,
-                args.json,
-                args.include_paths,
-                args.format,
-                vault.as_ref(),
-            )?;
+            render_results(&results, args.json, args.include_paths, args.format, &vault)?;
             Ok(())
         }
         SearchMode::Hybrid(args) => {
-            let _ = embeddings
-                .as_ref()
-                .expect("embedding pipeline required for hybrid search");
             info!(query = args.query.as_str(), limit = ?args.limit, "executing hybrid search");
             let results = service
                 .search_hybrid(&args.query, args.limit)
                 .await
                 .context("failed to execute hybrid search")?;
-            render_results(
-                &results,
-                args.json,
-                args.include_paths,
-                args.format,
-                vault.as_ref(),
-            )?;
+            render_results(&results, args.json, args.include_paths, args.format, &vault)?;
             Ok(())
         }
     }
@@ -172,15 +144,8 @@ async fn execute_fts_search(
         .context("failed to execute FTS search")
 }
 
-async fn ensure_daemon_ready(ctx: &CommandContext, vault: &Vault) -> Result<DaemonStatus> {
-    let default_socket = vault.paths().arrowhead_dir.join("daemon/control.sock");
-    let socket_path = ctx
-        .config
-        .daemon
-        .socket_path
-        .clone()
-        .unwrap_or(default_socket);
-
+async fn ensure_daemon_ready(vault: &Vault) -> Result<DaemonStatus> {
+    let socket_path = vault.paths().arrowhead_dir.join("daemon/control.sock");
     match send_control_request(&socket_path, ControlRequest::StatusSnapshot).await {
         Ok(ControlResponse::Status { status }) => Ok(status),
         Ok(ControlResponse::Error { message }) => {
@@ -190,13 +155,7 @@ async fn ensure_daemon_ready(ctx: &CommandContext, vault: &Vault) -> Result<Daem
             bail!("arrowhead daemon acknowledged shutdown; restart it with `arrowhead index start`")
         }
         Err(err) => {
-            let default_status = vault.paths().arrowhead_dir.join("daemon/status.json");
-            let status_path = ctx
-                .config
-                .daemon
-                .status_path
-                .clone()
-                .unwrap_or(default_status);
+            let status_path = vault.paths().arrowhead_dir.join("daemon/status.json");
             if let Some(status) = DaemonStatus::load_from_path(&status_path)? {
                 Err(anyhow!(
                     "arrowhead daemon appears offline (last update {}). Start it with `arrowhead index start` and retry.",

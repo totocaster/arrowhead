@@ -355,15 +355,34 @@ fn vault_path(ctx: &CommandContext) -> Result<PathBuf> {
 }
 
 fn build_runtime_options(ctx: &CommandContext, vault_path: PathBuf) -> RuntimeOptions {
-    RuntimeOptions::new(vault_path)
-        .with_embedding_model(ctx.config.embedding_model.clone())
-        .with_daemon_socket(ctx.config.daemon.socket_path.clone())
-        .with_daemon_status(ctx.config.daemon.status_path.clone())
+    RuntimeOptions::new(vault_path).with_embedding_model(ctx.config.embedding_model.clone())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::read_lines_trimmed;
+    use super::{CommandContext, McpRuntime, build_runtime_options, read_lines_trimmed};
+    use crate::config::AppConfig;
+
+    #[tokio::test]
+    async fn stale_config_paths_cannot_redirect_the_mcp_daemon_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut config = AppConfig {
+            vault: Some(root.clone()),
+            embedding_model: None,
+            ..AppConfig::default()
+        };
+        config.daemon.socket_path = Some(root.join("stale.sock"));
+        config.daemon.status_path = Some(root.join("stale.json"));
+        let ctx = CommandContext::new(config, None, 0);
+        let options = build_runtime_options(&ctx, root.clone());
+        assert!(options.daemon_status.is_none());
+        let runtime = McpRuntime::initialise(options).await.unwrap();
+        assert_eq!(
+            runtime.daemon().socket_path(),
+            &root.join(".arrowhead/daemon/control.sock")
+        );
+    }
 
     #[test]
     fn read_lines_trimmed_filters_comments_and_blank_lines() {

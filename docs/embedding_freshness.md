@@ -5,6 +5,27 @@
 vector counts as current, what an indexing acknowledgement promises about it,
 and how the indexer repairs a vector that fell behind its note.
 
+## Which vault and model a query uses
+
+The CLI identifies a vault by its canonical root. The active vault keeps its
+model and auto-start preference in the original config fields. When another
+vault becomes active, the CLI saves the previous preferences under
+`other_vaults`. A missing model in a saved profile means FTS-only. A new
+vault defaults to the fast preset. MCP credentials belong to the user across
+vaults. CLI search and MCP resolve the daemon socket and status file from the
+selected vault.
+
+Only the indexer prepares or repairs the vector table. Readers check the
+stored preset, model repository and dimension before loading weights. CLI
+search checks the daemon first and reports an error for unavailable semantic
+or hybrid queries. Note context and MCP can still use the text index and graph.
+An FTS-only configuration skips model loading entirely.
+
+Hybrid search applies the similarity threshold to the vector matches
+before merging them with full-text results. Weights affect the order of
+the merged results. A lower weighted score cannot disqualify an existing
+match before the final result limit.
+
 ## A vector is current only for its note's index generation
 
 Every text reindex stamps the note row with a new `notes.indexed_at` value.
@@ -99,10 +120,10 @@ runs against the same index, can take a result slot until the next bootstrap.
 ## Compatibility
 
 - The freshness rule uses timestamps already stored since v0.3.0, so the rule
-  itself does not invalidate current vectors. Version 0.11.7 also introduces
-  [schema version 7](incremental_indexing.md#schema-version-7) for content
-  fingerprints. That schema upgrade rebuilds the index and regenerates all
-  embeddings on the first full pass.
+  itself does not invalidate current vectors. Version 0.11.7 introduced
+  schema version 7 for content fingerprints. Upgrading a version 7 index
+  to [schema version 8](incremental_indexing.md#schema-version-8) preserves
+  vectors. Earlier indexes need a full rebuild by the daemon.
 - Subsequent full passes re-embed only new or changed notes and notes whose
   stored vectors are stale.
 - The first bootstrap after an upgrade deletes vectors without a note row.

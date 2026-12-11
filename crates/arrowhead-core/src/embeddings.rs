@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::task;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use zerocopy::AsBytes;
 
 use crate::{
@@ -409,7 +409,6 @@ pub struct EmbeddingMatch {
 }
 
 struct EmbeddingPipelineInner {
-    descriptor: EmbeddingDescriptor,
     generator: Arc<EmbeddingGenerator>,
     store: Arc<EmbeddingStore>,
     model_changed: bool,
@@ -427,53 +426,70 @@ impl EmbeddingPipeline {
         true
     }
 
-    /// Prepare the embedding pipeline for the supplied vault and model identifier.
+    /// Prepare the index writer. Only this path may repair or reset the vector table.
     pub async fn initialise(
         vault: &Vault,
         database: Arc<IndexDatabase>,
         model_id: &str,
     ) -> Result<Self> {
+        let config = Self::model_config(vault, model_id)?;
+        let generator = EmbeddingGenerator::initialise(config)?;
+        let (store, changed) =
+            EmbeddingStore::bootstrap(database, generator.config().descriptor()).await?;
+        Ok(Self::new(generator, store, changed))
+    }
+
+    /// Attach a reader to an existing index. Check compatibility before loading weights
+    /// and never run schema changes or orphan cleanup on behalf of a query.
+    pub async fn attach(
+        vault: &Vault,
+        database: Arc<IndexDatabase>,
+        model_id: &str,
+    ) -> Result<Self> {
+        let config = Self::model_config(vault, model_id)?;
+        task::spawn_blocking(move || {
+            let store = EmbeddingStore::attach(database, config.descriptor())?;
+            let generator = EmbeddingGenerator::initialise(config)?;
+            Ok(Self::new(generator, store, false))
+        })
+        .await
+        .context("embedding reader task aborted")?
+    }
+
+    /// Keep non-semantic tools available when a vault is FTS-only or has no usable vectors.
+    pub async fn attach_optional(
+        vault: &Vault,
+        database: Arc<IndexDatabase>,
+        model_id: Option<&str>,
+    ) -> Option<Arc<Self>> {
+        let model = model_id.map(str::trim).filter(|id| !id.is_empty())?;
+        match Self::attach(vault, database, model).await {
+            Ok(pipeline) => Some(Arc::new(pipeline)),
+            Err(err) => {
+                warn!(error = %err, model, "semantic search unavailable; continuing without embeddings");
+                None
+            }
+        }
+    }
+
+    fn model_config(vault: &Vault, model_id: &str) -> Result<EmbeddingConfig> {
         let descriptor = EmbeddingDescriptor::resolve(model_id)?;
-        let vault_paths = vault.paths();
-        let models_dir = vault_paths
+        let models = vault
+            .paths()
             .arrowhead_dir
             .join("models")
             .join(descriptor.identifier());
+        Ok(EmbeddingConfig::new(descriptor, models))
+    }
 
-        info!(
-            model = descriptor.identifier(),
-            models_dir = %models_dir.display(),
-            "initialising embedding pipeline"
-        );
-
-        fs::create_dir_all(&models_dir).with_context(|| {
-            format!(
-                "failed to create embedding model directory {}",
-                models_dir.display()
-            )
-        })?;
-
-        let generator = EmbeddingGenerator::initialise(EmbeddingConfig::new(
-            descriptor.clone(),
-            models_dir.clone(),
-        ))?;
-        let (store, model_changed) =
-            EmbeddingStore::bootstrap(Arc::clone(&database), &descriptor).await?;
-
-        let pipeline = Self {
+    fn new(generator: EmbeddingGenerator, store: EmbeddingStore, model_changed: bool) -> Self {
+        Self {
             inner: Arc::new(EmbeddingPipelineInner {
-                descriptor,
                 generator: Arc::new(generator),
                 store: Arc::new(store),
                 model_changed,
             }),
-        };
-        info!(
-            model = pipeline.descriptor().identifier(),
-            reset = model_changed,
-            "embedding pipeline ready"
-        );
-        Ok(pipeline)
+        }
     }
 
     /// Access the generator component.
@@ -488,7 +504,7 @@ impl EmbeddingPipeline {
 
     /// Descriptor describing the active model.
     pub fn descriptor(&self) -> &EmbeddingDescriptor {
-        &self.inner.descriptor
+        self.generator().config().descriptor()
     }
 
     /// Whether the pipeline had to reset embeddings due to a model change.
@@ -515,6 +531,39 @@ pub struct EmbeddingStore {
 }
 
 impl EmbeddingStore {
+    fn new(database: Arc<IndexDatabase>, descriptor: &EmbeddingDescriptor) -> Self {
+        Self {
+            database,
+            dimension: descriptor.dimension(),
+            model_id: descriptor.identifier().to_string(),
+        }
+    }
+
+    fn attach(database: Arc<IndexDatabase>, descriptor: &EmbeddingDescriptor) -> Result<Self> {
+        {
+            // Read the table and descriptor from the same SQLite snapshot.
+            let mut conn = database.connection()?;
+            let tx = conn.transaction()?;
+            if !embedding_table_exists(&tx)? {
+                bail!("no vector index found; start the indexer with embeddings enabled");
+            }
+            let stored = load_embedding_metadata(&tx)?
+                .context("vector index has no model metadata; restart the indexer")?;
+            if !stored.matches(descriptor) {
+                bail!(
+                    "vector index uses {} ({}, {} dimensions), expected {} ({}, {} dimensions); check this vault's embedding settings",
+                    stored.model_id,
+                    stored.repository,
+                    stored.dimension,
+                    descriptor.identifier(),
+                    descriptor.repository(),
+                    descriptor.dimension(),
+                );
+            }
+        }
+        Ok(Self::new(database, descriptor))
+    }
+
     /// Ensure the sqlite-vec table exists and matches the requested descriptor.
     pub async fn bootstrap(
         database: Arc<IndexDatabase>,
@@ -540,12 +589,7 @@ impl EmbeddingStore {
         .await
         .context("embedding bootstrap task aborted")??;
 
-        let store = Self {
-            database,
-            dimension: descriptor.dimension(),
-            model_id: descriptor.identifier().to_string(),
-        };
-        Ok((store, model_changed))
+        Ok((Self::new(database, descriptor), model_changed))
     }
 
     /// Persist (or replace) embeddings for the supplied records.
@@ -999,6 +1043,41 @@ mod tests {
             vector,
             indexed_at,
         }
+    }
+
+    #[tokio::test]
+    async fn attaching_readers_never_migrates_or_cleans_vectors() -> Result<()> {
+        let dir = tempdir()?;
+        let vault = Vault::new(crate::VaultConfig::new(dir.path().to_path_buf()))?;
+        let database = Arc::new(IndexDatabase::open(dir.path().join("index.db"))?);
+        let descriptor = EmbeddingDescriptor::resolve("good")?;
+        let (writer, _) = EmbeddingStore::bootstrap(Arc::clone(&database), &descriptor).await?;
+        let vector = axis_vector(descriptor.dimension(), 0);
+        writer
+            .upsert_embeddings(&[
+                vector_record("live", vector.clone(), index_note_row(&database, "live")),
+                vector_record("orphan", vector.clone(), Utc::now()),
+            ])
+            .await?;
+        let reader = EmbeddingStore::attach(Arc::clone(&database), &descriptor)?;
+        assert_eq!(reader.vector_for_note("live").await?, Some(vector.clone()));
+        let error = EmbeddingPipeline::attach(&vault, Arc::clone(&database), "fast")
+            .await
+            .expect_err("mismatched preset");
+        assert!(
+            error.to_string().contains("vector index uses good"),
+            "{error}"
+        );
+        assert!(!vault.paths().arrowhead_dir.join("models").exists());
+        assert_eq!(writer.vector_for_note("live").await?, Some(vector.clone()));
+        assert_eq!(writer.vector_for_note("orphan").await?, Some(vector));
+        let conn = database.connection()?;
+        assert!(
+            load_embedding_metadata(&conn)?
+                .unwrap()
+                .matches(&descriptor)
+        );
+        Ok(())
     }
 
     #[tokio::test]
