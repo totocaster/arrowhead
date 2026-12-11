@@ -1537,36 +1537,11 @@ impl ContextService {
         let candidates = self
             .search_notes_by_phrase(phrase, limit.max(1) * 2, exclude_ids, reason)
             .await?;
-        if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let vault = Arc::clone(&self.vault);
-        let note_ids = candidates
-            .iter()
-            .map(|item| item.note_id.clone())
-            .collect::<Vec<_>>();
         let phrase = phrase.to_string();
-        let matching_ids = task::spawn_blocking(move || -> HashSet<String> {
-            let mut matches = HashSet::new();
-            for note_id in note_ids {
-                let Ok(note) = vault.load_note(&note_id) else {
-                    continue;
-                };
-                if note_contains_literal_phrase(&note, &phrase) {
-                    matches.insert(note_id);
-                }
-            }
-            matches
+        self.filter_note_candidates(candidates, limit, move |note| {
+            note_contains_literal_phrase(note, &phrase)
         })
         .await
-        .context("literal note match task aborted")?;
-
-        Ok(candidates
-            .into_iter()
-            .filter(|item| matching_ids.contains(&item.note_id))
-            .take(limit.max(1))
-            .collect())
     }
 
     async fn search_notes_by_exact_metric_key(
@@ -1579,36 +1554,39 @@ impl ContextService {
         let candidates = self
             .search_notes_by_phrase(metric_key, limit.max(1) * 4, exclude_ids, reason)
             .await?;
+        let metric_key = metric_key.to_ascii_lowercase();
+        self.filter_note_candidates(candidates, limit, move |note| {
+            extract_metric_key_mentions(note).contains(&metric_key)
+        })
+        .await
+    }
+
+    async fn filter_note_candidates(
+        &self,
+        candidates: Vec<ContextNoteItem>,
+        limit: usize,
+        matches: impl Fn(&NoteRecord) -> bool + Send + 'static,
+    ) -> Result<Vec<ContextNoteItem>> {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
 
         let vault = Arc::clone(&self.vault);
-        let note_ids = candidates
-            .iter()
-            .map(|item| item.note_id.clone())
-            .collect::<Vec<_>>();
-        let metric_key = metric_key.to_ascii_lowercase();
-        let matching_ids = task::spawn_blocking(move || -> HashSet<String> {
-            let mut matches = HashSet::new();
-            for note_id in note_ids {
-                let Ok(note) = vault.load_note(&note_id) else {
-                    continue;
-                };
-                if extract_metric_key_mentions(&note).contains(&metric_key) {
-                    matches.insert(note_id);
-                }
-            }
-            matches
+        task::spawn_blocking(move || -> Result<_> {
+            let snapshot = vault.inventory_snapshot()?;
+            Ok(candidates
+                .into_iter()
+                .filter(|item| {
+                    snapshot
+                        .get_by_id(&item.note_id)
+                        .and_then(|entry| vault.load_note_from_entry(entry).ok())
+                        .is_some_and(|note| matches(&note))
+                })
+                .take(limit.max(1))
+                .collect())
         })
         .await
-        .context("metric-key note match task aborted")?;
-
-        Ok(candidates
-            .into_iter()
-            .filter(|item| matching_ids.contains(&item.note_id))
-            .take(limit.max(1))
-            .collect())
+        .context("note match task aborted")?
     }
 
     async fn note_items_for_dates(

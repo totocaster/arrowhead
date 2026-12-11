@@ -35,15 +35,15 @@ use crate::{MetadataMap, NoteId, NoteRecord};
 
 pub(crate) mod contained_fs;
 
-/// Why [`Vault::create_note`], [`Vault::write_note`], or [`Vault::delete_note`]
-/// was refused or failed. An I/O failure can leave a partial change.
+/// Why a note mutation was refused or failed. An I/O failure can leave a
+/// partial change.
 ///
 /// Note changes never follow symbolic links. A symlink anywhere on the note
 /// path is refused, whether it points outside the vault, inside it, or nowhere.
 /// See `docs/note_mutations.md` and `docs/vault_write_containment.md`.
 #[derive(Debug, thiserror::Error)]
 pub enum NoteMutationError {
-    /// The note id is malformed, or names a path that vault inventory never
+    /// The note id is malformed, ambiguous, or names a path that vault inventory never
     /// lists: Arrowhead's folder, the attachments folder, a hidden folder, a
     /// folder named `attachments`, or an ignored path.
     #[error("{0}")]
@@ -57,7 +57,7 @@ pub enum NoteMutationError {
         /// Note id as the caller supplied it.
         note_id: String,
     },
-    /// [`Vault::delete_note`] found no note at the note path.
+    /// [`Vault::delete_note`] or [`Vault::update_note`] found no note at the note path.
     #[error("note {note_id} does not exist")]
     NotFound {
         /// Note id as the caller supplied it.
@@ -94,7 +94,7 @@ pub enum NoteMutationError {
     Io {
         /// Note id as the caller supplied it.
         note_id: String,
-        /// The change that failed: `create`, `write`, or `delete`.
+        /// The operation that failed: `locate`, `create`, `write`, or `delete`.
         action: &'static str,
         /// Absolute path where the failure happened.
         path: PathBuf,
@@ -483,7 +483,11 @@ impl Vault {
         let relative = normalise_relative_path(Path::new(note_id))
             .ok_or_else(|| anyhow!("invalid note id: {note_id}"))?;
 
-        if !self.inventory_lists(&append_md_extension(relative.clone())) {
+        let file = append_md_extension(relative.clone());
+        if derive_note_id(&file)? != note_id {
+            bail!("invalid note id: {note_id:?} does not match its inventory spelling");
+        }
+        if !self.inventory_lists(&file) {
             bail!(
                 "invalid note id: {note_id} points to an internal, hidden, attachment, or ignored vault path"
             );
@@ -492,10 +496,10 @@ impl Vault {
         Ok(relative)
     }
 
-    /// Resolve a note identifier to an absolute path including the `.md` extension.
+    /// Resolve an unambiguous id to its inventoried path, or to the path a
+    /// new note would use. For bulk reads use [`Vault::inventory`] instead.
     pub fn note_file_path(&self, note_id: &str) -> Result<PathBuf> {
-        let relative = append_md_extension(self.relative_path_from_id(note_id)?);
-        Ok(self.note_path(relative))
+        Ok(self.note_path(self.resolve_note_file(note_id, None)?))
     }
 
     /// Create a note that does not exist yet, creating missing parent folders.
@@ -509,7 +513,7 @@ impl Vault {
         metadata: &MetadataMap,
         body: &str,
     ) -> Result<(), NoteMutationError> {
-        let relative = self.mutable_note_path(note_id)?;
+        let relative = self.resolve_note_file(note_id, None)?;
         let content = compose_note_content(metadata, body)?;
         info!(note_id, path = %relative.display(), "creating note");
         contained_fs::create(&self.paths.root, &relative, content.as_bytes())
@@ -531,10 +535,26 @@ impl Vault {
         metadata: &MetadataMap,
         body: &str,
     ) -> Result<(), NoteMutationError> {
-        let relative = self.mutable_note_path(note_id)?;
+        let relative = self.resolve_note_file(note_id, None)?;
+        self.replace_note(note_id, &relative, metadata, body)
+    }
+
+    /// Save a loaded record only if its id still identifies the same path.
+    pub fn update_note(&self, note: &NoteRecord) -> Result<(), NoteMutationError> {
+        let relative = self.resolve_note_file(&note.id, Some(&note.relative_path))?;
+        self.replace_note(&note.id, &relative, &note.metadata, &note.content)
+    }
+
+    fn replace_note(
+        &self,
+        note_id: &str,
+        relative: &Path,
+        metadata: &MetadataMap,
+        body: &str,
+    ) -> Result<(), NoteMutationError> {
         let content = compose_note_content(metadata, body)?;
         info!(note_id, path = %relative.display(), "writing note to disk");
-        contained_fs::replace(&self.paths.root, &relative, content.as_bytes())
+        contained_fs::replace(&self.paths.root, relative, content.as_bytes())
             .map_err(|refusal| self.refused(refusal, note_id, "write"))
     }
 
@@ -542,16 +562,45 @@ impl Vault {
     ///
     /// Returns the removed folders relative to the vault root, deepest first.
     pub fn delete_note(&self, note_id: &str) -> Result<Vec<PathBuf>, NoteMutationError> {
-        let relative = self.mutable_note_path(note_id)?;
+        let relative = self.resolve_note_file(note_id, None)?;
         info!(note_id, path = %relative.display(), "deleting note");
         contained_fs::remove(&self.paths.root, &relative, 0)
             .map_err(|refusal| self.refused(refusal, note_id, "delete"))
     }
 
-    fn mutable_note_path(&self, note_id: &str) -> Result<PathBuf, NoteMutationError> {
-        self.relative_path_from_id(note_id)
-            .map(append_md_extension)
-            .map_err(|err| NoteMutationError::InvalidId(err.to_string()))
+    fn resolve_note_file(
+        &self,
+        note_id: &str,
+        loaded_path: Option<&Path>,
+    ) -> Result<PathBuf, NoteMutationError> {
+        let stem = self
+            .relative_path_from_id(note_id)
+            .map_err(|err| NoteMutationError::InvalidId(err.to_string()))?;
+
+        let paths = self
+            .inventory_walk()
+            .all_paths_for_id(note_id)
+            .map_err(|err| NoteMutationError::Io {
+                note_id: note_id.to_owned(),
+                action: "locate",
+                path: self.paths.root.clone(),
+                error: io::Error::other(err),
+            })?;
+        let mut matches = paths.into_iter();
+        let first = matches.next();
+        if let (Some(path), Some(other)) = (&first, matches.next()) {
+            return Err(NoteMutationError::InvalidId(format!(
+                "ambiguous note id {note_id:?} matches both {path:?} and {other:?}"
+            )));
+        }
+        if let Some(expected) = loaded_path {
+            if first.as_deref() != Some(expected) {
+                return Err(NoteMutationError::NotFound {
+                    note_id: note_id.to_owned(),
+                });
+            }
+        }
+        Ok(first.unwrap_or_else(|| append_md_extension(stem)))
     }
 
     fn refused(
@@ -754,12 +803,18 @@ impl Vault {
 
     /// Load a note by its identifier.
     pub fn load_note(&self, note_id: &str) -> Result<NoteRecord> {
-        let inventory = self.inventory()?;
-        let entry = inventory
+        self.load_note_with_raw(note_id).map(|(note, _)| note)
+    }
+
+    /// Return the parsed note and the exact text it was parsed from.
+    pub fn load_note_with_raw(&self, note_id: &str) -> Result<(NoteRecord, String)> {
+        let paths = self.inventory_walk().all_paths_for_id(note_id)?;
+        let entry = self
+            .inventory_entries(paths)?
             .into_iter()
-            .find(|entry| entry.id == note_id)
+            .next()
             .with_context(|| format!("note {note_id} not found in vault"))?;
-        self.load_note_from_entry(&entry)
+        self.read_note_entry(&entry)
     }
 
     /// Build and cache vault inventory for reuse across operations.
@@ -774,7 +829,7 @@ impl Vault {
 
     /// Build an inventory of all markdown notes without parsing their contents.
     pub fn inventory(&self) -> Result<Vec<NoteInventoryEntry>> {
-        Ok(self.inventory_snapshot()?.into_entries())
+        self.build_inventory_entries()
     }
 
     /// Discover metrics files using the resolved metrics conventions.
@@ -947,6 +1002,10 @@ impl Vault {
 
     /// Load a note using a precomputed inventory entry.
     pub fn load_note_from_entry(&self, entry: &NoteInventoryEntry) -> Result<NoteRecord> {
+        self.read_note_entry(entry).map(|(note, _)| note)
+    }
+
+    fn read_note_entry(&self, entry: &NoteInventoryEntry) -> Result<(NoteRecord, String)> {
         let raw = fs::read_to_string(&entry.absolute_path)
             .with_context(|| format!("failed to read note {}", entry.absolute_path.display()))?;
 
@@ -971,7 +1030,7 @@ impl Vault {
             "loaded note from inventory entry"
         );
 
-        Ok(NoteRecord {
+        let note = NoteRecord {
             id: entry.id.clone(),
             title,
             metadata,
@@ -979,7 +1038,8 @@ impl Vault {
             relative_path: entry.relative_path.clone(),
             file_modified_at: entry.file_modified_at,
             created_at: entry.created_at,
-        })
+        };
+        Ok((note, raw))
     }
 }
 
@@ -1211,6 +1271,131 @@ mod tests {
         assert!(note.content.contains("# Other"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn exact_note_id_preserves_markdown_suffixes_and_inventory_spelling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let vault = Vault::new(VaultConfig::new(root.to_owned())).expect("vault");
+        let metadata = MetadataMap::default();
+        for (id, name) in [
+            ("Plan.md", "Plan.md.md"),
+            ("Upper", "Upper.MD"),
+            ("Spaced", " Spaced .md"),
+            ("Nested/Note", " Nested/Note.md"),
+        ] {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "original\n").unwrap();
+            assert_eq!(vault.load_note(id).unwrap().relative_path, Path::new(name));
+            assert_eq!(vault.note_file_path(id).unwrap(), vault.note_path(name));
+            assert!(matches!(
+                vault.create_note(id, &metadata, "duplicate"),
+                Err(NoteMutationError::AlreadyExists { .. })
+            ));
+            vault.write_note(id, &metadata, "updated\n").unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "updated\n");
+            vault.delete_note(id).unwrap();
+            assert!(!path.exists());
+        }
+        assert!(vault.inventory().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_note_id_rejects_ambiguous_or_noncanonical_mutations() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let vault = Vault::new(VaultConfig::new(root.to_owned())).expect("vault");
+        fs::write(root.join("Note.md"), "ordinary").unwrap();
+        fs::write(root.join(" Note.md"), "first").unwrap();
+        let before = tree(root);
+        let metadata = MetadataMap::default();
+        for id in ["Note", " Note", "Note ", "./Note", "Sub/../Note"] {
+            for result in [
+                vault.create_note(id, &metadata, "new"),
+                vault.write_note(id, &metadata, "updated"),
+                vault.delete_note(id).map(drop),
+            ] {
+                assert!(
+                    matches!(result, Err(NoteMutationError::InvalidId(_))),
+                    "{id:?}: {result:?}"
+                );
+            }
+            assert_eq!(tree(root), before);
+        }
+        assert_eq!(vault.load_note("Note").unwrap().content, "first");
+        vault.write_note("Other.md", &metadata, "new").unwrap();
+        assert_eq!(
+            vault.load_note("Other.md").unwrap().relative_path,
+            Path::new("Other.md.md")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_note_id_lookup_agrees_with_inventory_across_folder_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let vault = Vault::new(VaultConfig::new(root.to_owned())).unwrap();
+        for path in [
+            "Parent/Child.md",
+            " Parent/Child.MD",
+            r"Parent\Child.md",
+            "Parent /Child.md",
+            "Parent/Child.md.md",
+            "Parent/.hidden/Child.md",
+            "Other/Nested/Leaf .md",
+        ] {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, path).unwrap();
+        }
+        let paths = vault.list_markdown_paths().unwrap();
+        for entry in vault.inventory().unwrap() {
+            let candidates: Vec<_> = paths
+                .iter()
+                .filter(|path| derive_note_id(path).unwrap() == entry.id)
+                .cloned()
+                .collect();
+            assert_eq!(
+                vault.inventory_walk().all_paths_for_id(&entry.id).unwrap(),
+                candidates
+            );
+            assert_eq!(
+                vault.load_note(&entry.id).unwrap().relative_path,
+                entry.relative_path
+            );
+        }
+        let before = tree(root);
+        assert!(matches!(
+            vault.delete_note("Parent/Child"),
+            Err(NoteMutationError::InvalidId(_))
+        ));
+        assert_eq!(tree(root), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_note_id_cannot_redirect_a_loaded_update_to_a_different_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let vault = Vault::new(VaultConfig::new(root.to_owned())).unwrap();
+        fs::write(root.join(" Note.md"), "original").unwrap();
+        let mut note = vault.load_note("Note").unwrap();
+        note.content = "edited".into();
+        fs::rename(root.join(" Note.md"), root.join("Note.md")).unwrap();
+        assert!(matches!(
+            vault.update_note(&note),
+            Err(NoteMutationError::NotFound { .. })
+        ));
+        assert_eq!(
+            fs::read_to_string(root.join("Note.md")).unwrap(),
+            "original"
+        );
+        assert!(!root.join(" Note.md").exists());
+    }
+
     #[test]
     fn vault_internal_paths_follow_canonical_root() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1250,14 +1435,13 @@ mod tests {
             append_md_extension(PathBuf::from("Nested/Notes v1.2")),
             PathBuf::from("Nested/Notes v1.2.md")
         );
-        // Paths that already carry the extension are left untouched.
         assert_eq!(
             append_md_extension(PathBuf::from("Already.md")),
-            PathBuf::from("Already.md")
+            PathBuf::from("Already.md.md")
         );
         assert_eq!(
             append_md_extension(PathBuf::from("Upper.MD")),
-            PathBuf::from("Upper.MD")
+            PathBuf::from("Upper.MD.md")
         );
     }
 
@@ -2134,19 +2318,34 @@ impl InventoryWalk<'_> {
             .unwrap_or_else(|_| Path::new(""))
     }
 
+    fn all_paths_for_id(&self, note_id: &str) -> Result<Vec<PathBuf>> {
+        self.collect_matching(self.root, Some(note_id))
+    }
+
     /// Vault-relative note paths at or below the directory `start`, sorted.
     fn collect(&self, start: &Path) -> Result<Vec<PathBuf>> {
+        self.collect_matching(start, None)
+    }
+
+    fn collect_matching(&self, start: &Path, note_id: Option<&str>) -> Result<Vec<PathBuf>> {
         let mut stack = vec![start.to_path_buf()];
         let mut files = Vec::new();
 
         while let Some(dir) = stack.pop() {
             for (path, file_type) in read_dir_entries(&dir)? {
+                let relative = self.relative(&path);
                 if file_type.is_dir() {
-                    if self.admits_dir(&path) {
+                    if self.admits_dir(&path)
+                        && note_id.is_none_or(|id| matches_note_id_prefix(relative, id))
+                    {
                         stack.push(path);
                     }
-                } else if file_type.is_file() && self.admits_file(&path) {
-                    files.push(self.relative(&path).to_path_buf());
+                } else if file_type.is_file()
+                    && self.admits_file(&path)
+                    && note_id
+                        .is_none_or(|id| derive_note_id(relative).is_ok_and(|found| found == id))
+                {
+                    files.push(relative.to_path_buf());
                 }
             }
         }
@@ -2346,28 +2545,25 @@ fn metadata_to_yaml(metadata: &MetadataMap) -> Result<String> {
 /// must not be used here: it would replace everything after the last dot and
 /// point at a different file. This is the inverse of [`derive_note_id`].
 fn append_md_extension(mut relative: PathBuf) -> PathBuf {
-    let already_md = relative
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
-    if already_md {
-        return relative;
-    }
-
     let mut file_name = relative.file_name().map(OsString::from).unwrap_or_default();
     file_name.push(".md");
     relative.set_file_name(file_name);
     relative
 }
 
+// Match the prefix exactly as derive_note_id sees it. Only leading spaces
+// are trimmed here because spaces before a path separator are significant.
+fn matches_note_id_prefix(folder: &Path, note_id: &str) -> bool {
+    let prefix = folder.to_string_lossy().trim_start().replace('\\', "/");
+    note_id
+        .strip_prefix(&prefix)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
 fn derive_note_id(path: &Path) -> Result<NoteId> {
     let mut without_ext = path.to_path_buf();
     without_ext.set_extension("");
-    let id = without_ext
-        .to_string_lossy()
-        .replace("\\", "/")
-        .trim()
-        .to_string();
+    let id = without_ext.to_string_lossy().trim().replace('\\', "/");
 
     if id.is_empty() {
         bail!("note path {path:?} does not produce a valid identifier");

@@ -390,6 +390,27 @@ async fn notes_read_returns_expected_fields() {
 }
 
 #[tokio::test]
+async fn exact_note_id_reads_raw_and_parsed_content_from_the_same_file() {
+    let temp_dir = copy_fixture();
+    fs::write(temp_dir.path().join("Plan.md"), "sibling").unwrap();
+    let raw = "---\ntitle: Selected\n---\nbody\n";
+    fs::write(temp_dir.path().join(" Plan.md.MD"), raw).unwrap();
+    let handler = build_handler(&temp_dir).await;
+    let read = call_tool_structured(&handler, "notes_read", json!({ "noteId": "Plan.md" })).await;
+    assert_eq!(read["raw"], raw);
+    assert_eq!(read["content"], "body\n");
+    assert_eq!(read["relativePath"], " Plan.md.MD");
+    let created = call_tool_structured(
+        &handler,
+        "notes_create",
+        json!({ "noteId": "Other.md", "content": "new" }),
+    )
+    .await;
+    assert_eq!(created["noteId"], "Other.md");
+    assert!(temp_dir.path().join("Other.md.md").is_file());
+}
+
+#[tokio::test]
 async fn metrics_list_files_returns_results() {
     let temp_dir = copy_fixture();
     let handler = build_handler_with_metrics(&temp_dir).await;

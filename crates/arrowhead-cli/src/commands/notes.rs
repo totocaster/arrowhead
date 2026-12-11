@@ -229,32 +229,27 @@ pub async fn run(ctx: &CommandContext, command: &NotesCommand) -> Result<()> {
 }
 
 fn read_note_raw(vault: &Vault, note_id: &str) -> Result<String> {
-    let note = vault
-        .load_note(note_id)
+    let (_, raw) = vault
+        .load_note_with_raw(note_id)
         .with_context(|| format!("note {note_id} not found"))?;
-    let path = vault.note_path(&note.relative_path);
-    let content = fs::read_to_string(&path)
-        .with_context(|| format!("failed to read note file {}", path.display()))?;
-    Ok(content)
+    Ok(raw)
 }
 
 fn collect_note_list(vault: &Vault, args: &ListArgs) -> Result<Vec<(String, Option<String>)>> {
     let filters = NoteListFilters::from_args(args)?;
     let mut results = Vec::new();
-    for note_id in vault.list_note_ids()? {
-        if args.ids_only && !filters.has_metadata_filters() {
-            results.push((note_id, None));
-        } else {
-            let note = vault.load_note(&note_id)?;
+    let needs_metadata = !args.ids_only || filters.has_metadata_filters();
+    for entry in vault.inventory()? {
+        let title = if needs_metadata {
+            let note = vault.load_note_from_entry(&entry)?;
             if !filters.matches(&note) {
                 continue;
             }
-            if args.ids_only {
-                results.push((note_id, None));
-            } else {
-                results.push((note_id, note.title.clone()));
-            }
-        }
+            if args.ids_only { None } else { note.title }
+        } else {
+            None
+        };
+        results.push((entry.id, title));
         if let Some(limit) = filters.limit {
             if results.len() >= limit {
                 break;
@@ -477,11 +472,9 @@ fn create_note(vault: &Vault, args: &CreateArgs) -> Result<()> {
 }
 
 fn update_note(vault: &Vault, args: &UpdateArgs) -> Result<()> {
-    let note = vault
+    let mut note = vault
         .load_note(&args.note_id)
         .with_context(|| format!("note {} not found", args.note_id))?;
-
-    let mut metadata = note.metadata.clone();
 
     if let Some(title) = &args.title {
         if title.trim().is_empty() {
@@ -489,18 +482,17 @@ fn update_note(vault: &Vault, args: &UpdateArgs) -> Result<()> {
                 "empty note title updates are not allowed; omit `--title` to keep the current title"
             );
         }
-        metadata.insert("title".to_string(), JsonValue::String(title.clone()));
+        note.metadata
+            .insert("title".to_string(), JsonValue::String(title.clone()));
     }
 
-    merge_metadata_json(&mut metadata, &args.metadata)?;
+    merge_metadata_json(&mut note.metadata, &args.metadata)?;
 
-    let body = if args.content.is_some() || args.file.is_some() {
-        load_update_content(args.content.as_ref(), args.file.as_ref())?
-    } else {
-        note.content.clone()
-    };
+    if args.content.is_some() || args.file.is_some() {
+        note.content = load_update_content(args.content.as_ref(), args.file.as_ref())?;
+    }
 
-    vault.write_note(&args.note_id, &metadata, &body)?;
+    vault.update_note(&note)?;
     Ok(())
 }
 
@@ -531,8 +523,7 @@ fn clean_note_id(raw: &str) -> Result<String> {
         return Err(anyhow!("note id must not be empty"));
     }
 
-    let without_ext = trimmed.strip_suffix(".md").unwrap_or(trimmed);
-    let candidate = without_ext.trim_matches(|c| c == '/' || c == '\\').trim();
+    let candidate = trimmed.trim_matches(|c| c == '/' || c == '\\').trim();
     if candidate.is_empty() {
         return Err(anyhow!("note id must not be empty"));
     }
@@ -588,7 +579,7 @@ async fn run_similar_alias(
     vault: Arc<Vault>,
     args: &SimilarArgs,
 ) -> Result<()> {
-    let database = Arc::new(IndexDatabase::open(
+    let database = Arc::new(IndexDatabase::open_for_client(
         vault.paths().arrowhead_dir.join("index.db"),
     )?);
     let service = build_context_service(
@@ -774,6 +765,87 @@ mod tests {
                     { "id": "Reference", "title": null }
                 ]
             })
+        );
+    }
+
+    #[test]
+    fn exact_note_id_keeps_dot_md_siblings_independent() {
+        let temp = TempDir::new().unwrap();
+        let vault = Vault::new(VaultConfig::new(temp.path().to_owned())).unwrap();
+        let sibling = temp.path().join("Plan.md");
+        fs::write(&sibling, "sibling").unwrap();
+        create_note(
+            &vault,
+            &CreateArgs {
+                id: Some("Plan.md".into()),
+                title: None,
+                category: None,
+                content: Some("original".into()),
+                file: None,
+                metadata: None,
+            },
+        )
+        .unwrap();
+        update_note(
+            &vault,
+            &UpdateArgs {
+                note_id: "Plan.md".into(),
+                content: Some("updated".into()),
+                file: None,
+                title: None,
+                metadata: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            vault.load_note("Plan.md").unwrap().content.trim(),
+            "updated"
+        );
+        delete_note(
+            &vault,
+            &DeleteArgs {
+                note_id: "Plan.md".into(),
+                yes: true,
+            },
+        )
+        .unwrap();
+        assert!(!temp.path().join("Plan.md.md").exists());
+        assert_eq!(fs::read_to_string(sibling).unwrap(), "sibling");
+    }
+
+    #[test]
+    fn list_skips_unneeded_bodies_and_stops_after_matching_limit() {
+        let temp = TempDir::new().unwrap();
+        let vault = Vault::new(VaultConfig::new(temp.path().to_owned())).unwrap();
+        fs::write(temp.path().join("A.md"), "unmatched").unwrap();
+        fs::write(
+            temp.path().join("B.MD"),
+            "---\nstatus: done\ntitle: Match\n---\nbody",
+        )
+        .unwrap();
+        fs::write(temp.path().join("C.md"), [0xff]).unwrap();
+        let mut args = ListArgs {
+            ids_only: true,
+            json: false,
+            category: None,
+            status: None,
+            date_range: None,
+            limit: None,
+        };
+        assert_eq!(
+            collect_note_list(&vault, &args).unwrap(),
+            vec![("A".into(), None), ("B".into(), None), ("C".into(), None)]
+        );
+        args.status = Some("done".into());
+        args.limit = Some(1);
+        assert_eq!(
+            collect_note_list(&vault, &args).unwrap(),
+            vec![("B".into(), None)]
+        );
+        args.ids_only = false;
+        assert_eq!(
+            collect_note_list(&vault, &args).unwrap(),
+            vec![("B".into(), Some("Match".into()))]
         );
     }
 

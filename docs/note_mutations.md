@@ -9,14 +9,28 @@ and never write or delete note files themselves:
 | --- | --- |
 | `Vault::create_note` | Creates the note file and any missing parent folders. Fails if any entry already exists at the note path. |
 | `Vault::write_note` | Writes the new content to a temporary file in the note's folder and renames it over the note file. Creates missing parent folders. |
+| `Vault::update_note` | Saves a loaded record only when its id still points to the same file path at lookup. |
 | `Vault::delete_note` | Unlinks the note file, then removes the parent folders that the delete left empty. Returns those folders relative to the vault root, deepest first. |
 
-All three methods return `vault::NoteMutationError`.
+All four methods return `vault::NoteMutationError`.
 
 ## Accepted note ids
 
-A note id maps to `<id>.md` below the vault root. `Vault::relative_path_from_id`
-rejects an id that is absolute or contains `..`. It also rejects an id whose
+Note ids are literal, including a final `.md`. For a new note the CLI, MCP,
+and core append one extension. An id of `Plan` creates `Plan.md`, while
+`Plan.md` creates `Plan.md.md`. This also applies when `write_note` creates a
+missing note.
+
+For an existing note the vault uses the exact path from inventory, preserving
+spaces and extension case. For example, ` Plan.MD` has the id `Plan`. If both
+` Plan.MD` and `Plan.md` exist, reads keep the first path in sorted order.
+Mutations fail with `InvalidId` and name the conflicting paths. Rename one of
+the files to give it a distinct id before retrying. CLI and MCP updates also
+refuse to save if the id now points to a different path than the one loaded.
+Lookup does not lock the vault against concurrent edits.
+
+`Vault::relative_path_from_id` rejects an id that is absolute, contains `..`,
+or would produce a different id when indexed. It also rejects an id whose
 note file would sit in a folder that full inventory skips: `.arrowhead`, any
 hidden folder such as `.obsidian` or `.trash`, the attachments folder, any
 folder named `attachments`, or an ignored folder. The error is
@@ -52,9 +66,9 @@ then opens each folder on the note path relative to its parent folder's handle,
 with `O_NOFOLLOW`. The final step runs relative to the innermost folder handle:
 
 - `create_note` opens the file with `O_CREAT | O_EXCL | O_NOFOLLOW`.
-- `write_note` opens the existing note, if any, with `O_WRONLY | O_NOFOLLOW`
-  and without truncating it. It writes a temporary file created with
-  `O_CREAT | O_EXCL | O_NOFOLLOW`, then renames that file over the note with
+- `write_note` and `update_note` open the existing note, if any, with `O_WRONLY | O_NOFOLLOW`
+  and without truncating it. They write a temporary file created with
+  `O_CREAT | O_EXCL | O_NOFOLLOW`, then rename that file over the note with
   `renameat`.
 - `delete_note` calls `unlinkat`, and removes empty folders with
   `unlinkat(AT_REMOVEDIR)` against the folder handles it already holds.
@@ -77,7 +91,7 @@ delete. The vault root is never removed.
 | `InvalidId` | The note id is rejected, as described in "Accepted note ids". | invalid params |
 | `InvalidMetadata` | The metadata cannot be written as YAML frontmatter. | invalid params |
 | `AlreadyExists` | `create_note` found a non-symlink entry at the note path. | invalid params |
-| `NotFound` | `delete_note` found no note file. | invalid params |
+| `NotFound` | `delete_note` found no note file or `update_note` could no longer locate the loaded path. | invalid params |
 | `Symlink` | A symlink is on the note path. | invalid params |
 | `Misspelled` | The id reaches an existing folder or note that the vault spells differently. | invalid params |
 | `Io` | The filesystem rejected the change. | internal |

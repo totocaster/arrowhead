@@ -542,19 +542,9 @@ impl HandlerRegistry {
         let note_id = params.note_id.clone();
         let (record, raw) = task::spawn_blocking(move || {
             let vault = runtime.vault();
-            let note = vault
-                .load_note(&note_id)
-                .map_err(|err| map_note_load_error(err, &note_id))?;
-            let raw_path = vault.note_file_path(&note_id).map_err(|err| {
-                ProtocolError::internal(format!("failed to resolve note path {note_id}: {err}"))
-            })?;
-            let raw_content = std::fs::read_to_string(&raw_path).map_err(|err| {
-                ProtocolError::internal(format!(
-                    "failed to read note file {}: {err}",
-                    raw_path.display()
-                ))
-            })?;
-            Ok::<_, ProtocolError>((note, raw_content))
+            vault
+                .load_note_with_raw(&note_id)
+                .map_err(|err| map_note_load_error(err, &note_id))
         })
         .await
         .map_err(|err| ProtocolError::internal(format!("note read task aborted: {err}")))??;
@@ -568,25 +558,23 @@ impl HandlerRegistry {
     async fn handle_note_list(&self, request: Request) -> Result<Value, ProtocolError> {
         let params: NotesListParams = request.params.deserialize()?;
         let runtime = Arc::clone(&self.runtime);
-        let snapshot = task::spawn_blocking(move || {
-            runtime.vault().inventory_snapshot().map_err(|err| {
+        let mut entries = task::spawn_blocking(move || {
+            runtime.vault().inventory().map_err(|err| {
                 ProtocolError::internal(format!("failed to build vault inventory: {err}"))
             })
         })
         .await
         .map_err(|err| ProtocolError::internal(format!("inventory task aborted: {err}")))??;
 
-        let mut entries: Vec<_> = snapshot.entries().to_vec();
         entries.sort_by(|a, b| a.id.cmp(&b.id));
-
         if let Some(limit) = params.limit {
-            if entries.len() > limit {
-                entries.truncate(limit);
-            }
+            entries.truncate(limit);
         }
 
-        let note_ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
-        let titles = {
+        let titles = if params.ids_only {
+            Default::default()
+        } else {
+            let note_ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
             let database = Arc::clone(self.runtime.database());
             task::spawn_blocking(move || database.titles_for_notes(&note_ids))
                 .await
@@ -610,7 +598,7 @@ impl HandlerRegistry {
                 } else {
                     NoteListItem {
                         title: titles.get(&entry.id).cloned().unwrap_or(None),
-                        relative_path: Some(entry.relative_path.clone()),
+                        relative_path: Some(entry.relative_path),
                         file_modified_at: Some(entry.file_modified_at),
                         created_at: entry.created_at,
                         note_id: entry.id,
@@ -3313,8 +3301,7 @@ fn clean_note_id(raw: &str) -> Result<String, ProtocolError> {
         return Err(ProtocolError::invalid_params("note id must not be empty"));
     }
 
-    let without_ext = trimmed.strip_suffix(".md").unwrap_or(trimmed);
-    let candidate = without_ext.trim_matches(|c| c == '/' || c == '\\').trim();
+    let candidate = trimmed.trim_matches(|c| c == '/' || c == '\\').trim();
 
     if candidate.is_empty() {
         return Err(ProtocolError::invalid_params("note id must not be empty"));
@@ -3383,10 +3370,9 @@ fn update_note_in_vault(
         metadata,
     } = params;
 
-    let record = vault
+    let mut record = vault
         .load_note(&note_id)
         .map_err(|err| map_note_load_error(err, &note_id))?;
-    let mut metadata_map = record.metadata.clone();
 
     if let Some(title_value) = title {
         if title_value.trim().is_empty() {
@@ -3394,14 +3380,18 @@ fn update_note_in_vault(
                 "empty note title updates are not allowed; omit `title` to keep the current title",
             ));
         }
-        metadata_map.insert("title".to_string(), Value::String(title_value));
+        record
+            .metadata
+            .insert("title".to_string(), Value::String(title_value));
     }
 
-    merge_metadata_map(&mut metadata_map, metadata);
+    merge_metadata_map(&mut record.metadata, metadata);
 
-    let body = content.unwrap_or(record.content);
+    if let Some(content) = content {
+        record.content = content;
+    }
     vault
-        .write_note(&note_id, &metadata_map, &body)
+        .update_note(&record)
         .map_err(map_note_mutation_error)?;
     vault
         .load_note(&note_id)
