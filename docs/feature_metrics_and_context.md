@@ -325,7 +325,12 @@ arrowhead metrics assign-missing-ids --file Metrics/Legacy.metrics.ndjson
 
 ### CLI behavior
 
-- `metrics read` should accept both raw ids and `metric:<id>` references.
+- Use a raw id or `metric:<id>` to read, update or delete a record. New ids
+  cannot start with `metric:` or contain leading or trailing whitespace.
+  If a legacy row has the literal id `metric:A`, use `metric:metric:A` for it
+  and `A` for the other row. Arrowhead rejects the ambiguous reference `metric:A`.
+- Repair validation errors in the source file before updating a record.
+  Rows with warnings alone remain editable. An invalid row still reserves its id.
 - `metrics create` should write directly to the target NDJSON file and refresh
   the index.
 - `metrics update` should locate the canonical row by stable `id`, rewrite the

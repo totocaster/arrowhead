@@ -299,7 +299,7 @@ pub async fn run(ctx: &CommandContext, command: &MetricsCommand) -> Result<()> {
     let _logging_guard = logging::scoped_file_logging(&logs_dir, ctx.verbosity())?;
 
     let db_path = vault.paths().arrowhead_dir.join("index.db");
-    let database = Arc::new(IndexDatabase::open(&db_path)?);
+    let database = Arc::new(IndexDatabase::open_for_client(&db_path)?);
     let read_service = MetricsService::new(Arc::clone(&database));
     let mutation_service = MetricsMutationService::new(Arc::clone(&vault), database);
 

@@ -26,7 +26,9 @@ use tokio::task;
 
 use crate::{
     MetricIssueSeverity, MetricRecord, MetricRecordEntry, MetricValidationIssue, ParsedMetricRow,
-    Vault, parse_metrics_line, parse_metrics_reader,
+    Vault,
+    metrics_service::MetricReference,
+    parse_metrics_line, parse_metrics_reader,
     sqlite::IndexDatabase,
     vault::contained_fs::{self, Refusal},
 };
@@ -326,16 +328,20 @@ fn update_record(
         bail!("metrics update requires at least one field change");
     }
 
-    let metric_id = normalise_metric_reference(&input.metric_id)?;
-    let mut located = locate_unique_metric_row(vault, &metric_id)?;
-    let row = located.rows[located.row_index]
-        .record
-        .as_ref()
-        .ok_or_else(|| {
-            anyhow!(
-                "metric `{metric_id}` cannot be updated because its row is not structurally valid"
-            )
-        })?;
+    let reference = MetricReference::parse(&input.metric_id)?;
+    let metric_id = reference.id;
+    let mut located = locate_unique_metric_row(vault, &reference)?;
+    let source = &located.rows[located.row_index];
+    if source.has_errors() {
+        bail!(
+            "metric `{metric_id}` has invalid fields at {}:{}; repair the row before updating it",
+            located.relative_path.display(),
+            source.line_number
+        );
+    }
+    let row = source.record.as_ref().ok_or_else(|| {
+        anyhow!("metric `{metric_id}` cannot be updated because its row is not structurally valid")
+    })?;
 
     let mut updated = row.clone();
     if let Some(ts) = input.ts {
@@ -375,7 +381,7 @@ fn update_record(
     write_rows_preserving_raw_lines(vault, &located.relative_path, &located.rows)?;
     refresh_index_for_file(vault, database, &located.relative_path)?;
 
-    database.metric_record_by_id(&metric_id)?.ok_or_else(|| {
+    database.metric_record_by_id(metric_id)?.ok_or_else(|| {
         anyhow!("updated metric `{metric_id}` did not appear in the refreshed index")
     })
 }
@@ -385,8 +391,8 @@ fn delete_record(
     database: &IndexDatabase,
     metric_ref: &str,
 ) -> Result<DeletedMetricRecord> {
-    let metric_id = normalise_metric_reference(metric_ref)?;
-    let mut located = locate_unique_metric_row(vault, &metric_id)?;
+    let reference = MetricReference::parse(metric_ref)?;
+    let mut located = locate_unique_metric_row(vault, &reference)?;
     let source_line = located.rows[located.row_index].line_number;
     let source_file = located.relative_path.clone();
     located.rows.remove(located.row_index);
@@ -399,7 +405,7 @@ fn delete_record(
     }
 
     Ok(DeletedMetricRecord {
-        metric_id,
+        metric_id: reference.id.to_owned(),
         source_file,
         source_line,
     })
@@ -530,8 +536,12 @@ fn resolve_metrics_path(vault: &Vault, requested: &Path) -> Result<PathBuf> {
         })
 }
 
-fn locate_unique_metric_row(vault: &Vault, metric_id: &str) -> Result<LocatedMetricRow> {
-    let matches = locate_metric_rows(vault, metric_id)?;
+fn locate_unique_metric_row(
+    vault: &Vault,
+    reference: &MetricReference<'_>,
+) -> Result<LocatedMetricRow> {
+    let metric_id = reference.id;
+    let matches = locate_metric_rows(vault, reference)?;
     match matches.len() {
         0 => bail!("metric `{metric_id}` was not found in any discovered metrics file"),
         1 => Ok(matches.into_iter().next().expect("single match")),
@@ -543,7 +553,9 @@ fn locate_unique_metric_row(vault: &Vault, metric_id: &str) -> Result<LocatedMet
 }
 
 fn ensure_metric_id_available(vault: &Vault, metric_id: &str) -> Result<()> {
-    let matches = locate_metric_rows(vault, metric_id)?;
+    MetricReference::validate_new_id(metric_id)?;
+    let prefixed = format!("{}{metric_id}", crate::DEFAULT_METRIC_REFERENCE_PREFIX);
+    let matches = locate_metric_rows(vault, &MetricReference::parse(&prefixed)?)?;
     if matches.is_empty() {
         return Ok(());
     }
@@ -554,12 +566,33 @@ fn ensure_metric_id_available(vault: &Vault, metric_id: &str) -> Result<()> {
     )
 }
 
-fn locate_metric_rows(vault: &Vault, metric_id: &str) -> Result<Vec<LocatedMetricRow>> {
+fn locate_metric_rows(
+    vault: &Vault,
+    reference: &MetricReference<'_>,
+) -> Result<Vec<LocatedMetricRow>> {
     let mut matches = Vec::new();
     for file in vault.metrics_files()? {
         let rows = read_metrics_rows(vault, &file.relative_path)?;
         for (row_index, row) in rows.iter().enumerate() {
-            if row.record.as_ref().map(|record| record.id.as_str()) == Some(metric_id) {
+            let Some(record) = &row.record else {
+                if let Some(id) = extract_present_metric_id(&row.raw_line) {
+                    if id == reference.id || Some(id.as_str()) == reference.literal {
+                        bail!(
+                            "metric id `{id}` belongs to an invalid row at {}:{}. Repair it before editing",
+                            file.relative_path.display(),
+                            row.line_number
+                        );
+                    }
+                }
+                continue;
+            };
+            if reference.literal == Some(record.id.as_str()) {
+                bail!(
+                    "ambiguous metric reference `{}` also exists as a literal id",
+                    record.id
+                );
+            }
+            if record.id == reference.id {
                 matches.push(LocatedMetricRow {
                     relative_path: file.relative_path.clone(),
                     rows: rows.clone(),
@@ -902,6 +935,9 @@ fn render_metric_record_line(record: &MetricRecord) -> Result<String> {
         );
     }
     for (field, value) in &record.extra_fields {
+        if object.contains_key(field) {
+            bail!("extra field `{field}` would overwrite a metric field");
+        }
         object.insert(field.clone(), value.clone());
     }
 
@@ -942,18 +978,6 @@ fn trim_optional_string(value: Option<String>) -> Option<String> {
             Some(trimmed.to_string())
         }
     })
-}
-
-fn normalise_metric_reference(metric_ref: &str) -> Result<String> {
-    let trimmed = metric_ref.trim();
-    if trimmed.is_empty() {
-        bail!("metric id must not be empty");
-    }
-    Ok(trimmed
-        .strip_prefix("metric:")
-        .unwrap_or(trimmed)
-        .trim()
-        .to_string())
 }
 
 fn describe_validation_issues(issues: &[&MetricValidationIssue]) -> String {
@@ -1223,6 +1247,126 @@ mod tests {
             fetched.record.tags,
             vec!["health".to_string(), "weight".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn create_rejects_noncanonical_ids_before_writing() -> Result<()> {
+        let (dir, mutation, read) = build_service();
+        let file = "Metrics/Test.metrics.ndjson";
+        let path = dir.path().join("vault").join(file);
+        let original = mutation.create(create_request(file, "A", 1.0)).await?;
+        let bytes = fs::read(&path)?;
+        for id in [" A ", "metric:A", "metric:", " B ", "metric:B"] {
+            assert!(
+                mutation
+                    .create(create_request(file, id, 2.0))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fs::read(&path)?, bytes);
+            assert_eq!(
+                read.read_record("metric:A").await?.as_ref(),
+                Some(&original)
+            );
+        }
+        let mut request = create_request(file, "B", 2.0);
+        request.extra_fields.insert("id".into(), Value::from("A"));
+        assert!(mutation.create(request).await.is_err());
+        assert_eq!(fs::read(&path)?, bytes);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_rows_still_reserve_their_ids() -> Result<()> {
+        let (dir, mutation, _) = build_service();
+        let file = "Metrics/Test.metrics.ndjson";
+        let path = dir.path().join("vault").join(file);
+        fs::create_dir_all(path.parent().unwrap())?;
+        let original = r#"{"id":" A ","value":"broken"}"#;
+        fs::write(&path, original)?;
+        assert!(
+            mutation
+                .create(create_request(file, "A", 1.0))
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(path)?, original);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_prefixed_id_blocks_creating_its_unprefixed_sibling() -> Result<()> {
+        let (dir, mutation, _) = build_service();
+        let file = "Metrics/Test.metrics.ndjson";
+        let path = dir.path().join("vault").join(file);
+        let first = mutation.create(create_request(file, "A", 1.0)).await?;
+        let legacy = first.raw_line.replace(r#""A""#, r#""metric:A""#);
+        fs::write(&path, &legacy)?;
+        assert!(
+            mutation
+                .create(create_request(file, "A", 1.0))
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(path)?, legacy);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ambiguous_legacy_references_never_pick_a_sibling() -> Result<()> {
+        let (dir, mutation, read) = build_service();
+        let file = "Metrics/Test.metrics.ndjson";
+        let path = dir.path().join("vault").join(file);
+        let first = mutation.create(create_request(file, "A", 1.0)).await?;
+        let second = first.raw_line.replace(r#""A""#, r#""metric:A""#);
+        let bytes = format!("{}\n{second}\n", first.raw_line);
+        fs::write(&path, &bytes)?;
+        refresh_index_for_file(&mutation.vault, &mutation.database, Path::new(file))?;
+        assert!(read.read_record("metric:A").await.is_err());
+        assert!(
+            mutation
+                .update(MetricUpdateRequest {
+                    metric_id: "metric:A".into(),
+                    value: Some(5.0),
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+        );
+        assert!(mutation.delete("metric:A").await.is_err());
+        assert_eq!(fs::read_to_string(path)?, bytes);
+        assert_eq!(read.read_record("A").await?, Some(first));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn updates_preserve_invalid_source_rows_and_allow_warnings() -> Result<()> {
+        let (dir, mutation, read) = build_service();
+        let file = "Metrics/Test.metrics.ndjson";
+        let path = dir.path().join("vault").join(file);
+        let first = mutation.create(create_request(file, "A", 1.0)).await?;
+        let update = MetricUpdateRequest {
+            metric_id: "A".into(),
+            value: Some(2.0),
+            ..Default::default()
+        };
+        for field in [
+            r#""context":["legacy"]"#,
+            r#""date":"invalid""#,
+            r#""tags":["ok",1]"#,
+        ] {
+            let bytes = format!("{{{field},{}\n", &first.raw_line[1..]);
+            fs::write(&path, &bytes)?;
+            assert!(mutation.update(update.clone()).await.is_err(), "{field}");
+            assert_eq!(fs::read_to_string(&path)?, bytes);
+            assert_eq!(read.read_record("A").await?.as_ref(), Some(&first));
+        }
+        let custom = format!(r#"{{"custom":true,{}"#, &first.raw_line[1..]);
+        fs::write(&path, custom)?;
+        let updated = mutation.update(update).await?;
+        assert_eq!(updated.record.extra_fields["custom"], true);
+        assert_eq!(updated.record.value, 2.0);
+        Ok(())
     }
 
     #[tokio::test]

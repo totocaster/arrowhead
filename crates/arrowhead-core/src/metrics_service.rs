@@ -310,17 +310,34 @@ fn merge_metrics_date_range(target: &mut Option<DateRange>, next: DateRange) -> 
     Ok(())
 }
 
-fn normalise_metric_reference(metric_ref: &str) -> Result<String> {
-    let trimmed = metric_ref.trim();
-    if trimmed.is_empty() {
-        bail!("metric id must not be empty");
+pub(crate) struct MetricReference<'a> {
+    pub id: &'a str,
+    pub literal: Option<&'a str>,
+}
+
+impl<'a> MetricReference<'a> {
+    pub fn parse(input: &'a str) -> Result<Self> {
+        let input = input.trim();
+        let prefixed = input.strip_prefix(crate::DEFAULT_METRIC_REFERENCE_PREFIX);
+        let id = prefixed.unwrap_or(input).trim();
+        if id.is_empty() {
+            bail!("metric id must not be empty");
+        }
+        Ok(Self {
+            id,
+            literal: prefixed.map(|_| input),
+        })
     }
 
-    Ok(trimmed
-        .strip_prefix("metric:")
-        .unwrap_or(trimmed)
-        .trim()
-        .to_string())
+    pub fn validate_new_id(input: &'a str) -> Result<()> {
+        let reference = Self::parse(input)?;
+        if reference.id != input {
+            bail!(
+                "a new metric id cannot have surrounding whitespace or the reserved `metric:` prefix"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Read-oriented accessors for indexed metrics data.
@@ -350,10 +367,18 @@ impl MetricsService {
     /// Read a specific metric record by stable id or `metric:<id>` reference.
     pub async fn read_record(&self, metric_ref: &str) -> Result<Option<MetricRecordEntry>> {
         let database = Arc::clone(&self.database);
-        let metric_id = normalise_metric_reference(metric_ref)?;
-        task::spawn_blocking(move || database.metric_record_by_id(&metric_id))
-            .await
-            .context("metrics read task aborted")?
+        let input = metric_ref.to_owned();
+        task::spawn_blocking(move || {
+            let reference = MetricReference::parse(&input)?;
+            if let Some(literal) = reference.literal {
+                if database.metric_record_by_id(literal)?.is_some() {
+                    bail!("ambiguous metric reference `{literal}` also exists as a literal id");
+                }
+            }
+            database.metric_record_by_id(reference.id)
+        })
+        .await
+        .context("metrics read task aborted")?
     }
 
     /// Search indexed metrics records.
