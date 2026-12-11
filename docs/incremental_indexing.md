@@ -7,6 +7,26 @@ collects watcher paths into a batch, plans the batch with
 metrics files, and links inside the batch's paths match what a full pass
 (`Indexer::index_all`) would store for them.
 
+## Changing a generic workspace
+
+`workspace set --ignore`, `--clear-ignored`, `--attachments-dir` and
+`--clear-attachments` reconcile the index even when the file already has
+the requested values. The CLI stops the vault's daemon, saves changed
+settings, and prunes excluded notes and their links and vectors. If the
+daemon was running, the CLI restarts it with the model it reported and
+waits up to two minutes for a completed initial pass and idle status.
+If it was stopped, start it to index newly visible files. Restart any
+open MCP servers so they reload the vault settings.
+
+A daemon that predates the `indexing` status field cannot report its model.
+The CLI leaves that daemon stopped and reports the pending restart. Use the
+original vault configuration to restart after upgrading both binaries.
+
+`init --force` saves overrides before launch. Both forced initialization
+and `vault reset` remove generated index and runtime files. They keep
+`workspace.toml`, model downloads, metrics files and the metrics writer lock.
+Use Obsidian to change settings for an Obsidian vault.
+
 ## Every watcher path is a subtree
 
 The planner ignores event kinds, because the platform watcher does not report
@@ -141,33 +161,31 @@ folder's modification time changes. Under that watcher, a note created at the
 vault root costs a whole-vault reconcile. The daemon uses the platform watcher
 unless it is built with `WatcherStrategy::Poll`.
 
-## Schema version 7
+## Schema version 8
 
-`INDEX_SCHEMA_VERSION` is 7. Version 7 adds `notes.content_fingerprint`,
-`metric_files.content_fingerprint`, and the `idx_notes_relative_path` index.
+`INDEX_SCHEMA_VERSION` is 8. When a CLI, MCP server or daemon first opens
+a version 7 index, it adds `notes.fts_rowid` and fills it from the existing
+full-text table. This upgrade preserves note fingerprints, metrics and
+embeddings. New notes skip the full-text delete. Updates and removals use
+the stored row number and check the note id because a running version 7
+daemon can move a row. If the mapping is missing or stale, the next write
+finds the old entry by id and restores the mapping.
 
-`IndexDatabase::open` never deletes or replaces `index.db`. The daemon, the
-CLI, and the MCP server share that file, and a process with a connection to a
-replaced file keeps writing to a database that no other process reads. An
-index from an older version is rebuilt in place instead. One `BEGIN IMMEDIATE`
-transaction drops every table, creates the version 7 schema, and stores the
-new version. A process that opens the index during the rebuild waits up to
-five seconds for SQLite's write lock, reads the version again, and finds the
-work done. If the rebuild fails or its process dies, SQLite rolls the
-transaction back, and the next open rebuilds from the old index. Opening an
-index that already has version 7 takes no write lock.
+For indexes older than version 7, only the indexer can rebuild the database.
+Restart it with `arrowhead index restart`. The first pass then reindexes
+the vault and generates embeddings again. Clients refuse a rebuild.
+All processes refuse indexes from newer versions.
 
-`open` refuses an index from a newer version and leaves it untouched. The
-error names both versions. Upgrade Arrowhead to open this index.
-
-The rebuild empties the index. The first daemon pass after an upgrade
-therefore reindexes the whole vault and generates every embedding again. The
-file does not shrink, because new rows reuse the pages that the dropped tables
-freed.
+Arrowhead keeps the same database file so other open connections see the
+upgrade. The process that upgrades or rebuilds it takes a SQLite write lock
+with `BEGIN IMMEDIATE` and checks the version again. Concurrent openers wait
+up to five seconds for the lock. A failure rolls back the transaction. An
+up-to-date schema needs no write lock.
 
 ### Upgrade every Arrowhead process together
 
-Install the new `arrowhead` and `arrowheadd` at the same time. Then run
+Version 0.11.7 refuses to open a version 8 index. Install the new
+`arrowhead` and `arrowheadd` at the same time. Then run
 `arrowhead index restart`, and restart every MCP server that uses the vault.
 
 A daemon from 0.11.6 or earlier that keeps running after the rebuild still uses
@@ -179,7 +197,7 @@ Do not run 0.11.6 or earlier against a vault after 0.11.7 has opened its
 index. Those releases delete and recreate `index.db` whenever its version
 differs from theirs. A running 0.11.7 daemon then keeps writing to the deleted
 file, logs no error, and the CLI stops seeing its updates. Restart the daemon
-on 0.11.7 to recover.
+on the current release to recover.
 
 ## Known limits
 

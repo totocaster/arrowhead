@@ -46,7 +46,7 @@ static SQLITE_VEC_REGISTER: Once = Once::new();
 static SQLITE_VEC_STATUS: AtomicI32 = AtomicI32::new(rusqlite::ffi::SQLITE_OK);
 
 /// Current schema version for the Arrowhead index database.
-const INDEX_SCHEMA_VERSION: i32 = 7;
+const INDEX_SCHEMA_VERSION: i32 = 8;
 
 /// How long a connection waits for another connection's lock before failing.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -119,13 +119,28 @@ pub struct IndexDatabase {
     id: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemaAccess {
+    Indexer,
+    Client,
+}
+
 impl IndexDatabase {
     /// Open the database at the supplied path, creating its schema, or
     /// rebuilding it in place when an older release wrote it.
     ///
     /// Fails without changes when a newer release wrote the database.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_with_access(path.as_ref(), SchemaAccess::Indexer)
+    }
+
+    /// Open a CLI or MCP index without allowing a rebuild that discards embeddings.
+    pub fn open_for_client(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_access(path.as_ref(), SchemaAccess::Client)
+    }
+
+    fn open_with_access(path: &Path, access: SchemaAccess) -> Result<Self> {
+        let path = path.to_path_buf();
         debug!(path = %path.display(), "initialising SQLite index database");
 
         ensure_sqlite_vec_registered()?;
@@ -135,7 +150,7 @@ impl IndexDatabase {
             })?;
         }
 
-        initialise_schema(&path)
+        initialise_schema(&path, access)
             .with_context(|| format!("failed to initialise index database {}", path.display()))?;
 
         // Pragmas are per-connection in SQLite, so every pooled connection must
@@ -684,7 +699,7 @@ impl IndexDatabase {
     pub fn remove_note(&self, note_id: &str) -> Result<bool> {
         let mut conn = self.connection_for_thread()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("failed to start removal transaction")?;
 
         let embeddings_present = tx
@@ -704,8 +719,7 @@ impl IndexDatabase {
             .context("failed to remove note from vector index")?;
         }
 
-        tx.execute("DELETE FROM notes_fts WHERE id = ?1", [note_id])
-            .context("failed to remove note from FTS index")?;
+        remove_fts_row(&tx, note_id)?;
         let affected = tx
             .execute("DELETE FROM notes WHERE id = ?1", [note_id])
             .context("failed to remove note row")?;
@@ -925,17 +939,30 @@ impl IndexDatabase {
         indexed_at: DateTime<Utc>,
     ) -> Result<()> {
         let mut conn = self.connection_for_thread()?;
-        let tx = conn.transaction().context("failed to start transaction")?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("failed to start transaction")?;
+
+        remove_fts_row(&tx, &note.id)?;
+        let fts_content = format_content_for_fts(note);
+        let fts_metadata = format_metadata_for_fts(note, &extraction.metadata);
+        tx.execute(
+            "INSERT INTO notes_fts (id, content, metadata) VALUES (?1, ?2, ?3)",
+            params![&note.id, fts_content, fts_metadata],
+        )
+        .context("failed to insert FTS row")?;
+        let fts_rowid = tx.last_insert_rowid();
 
         tx.execute(
-            "INSERT INTO notes (id, title, relative_path, file_modified_at, indexed_at, created_at, content_fingerprint)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO notes (id, title, relative_path, file_modified_at, indexed_at, created_at, content_fingerprint, fts_rowid)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET
                  title = excluded.title,
                  relative_path = excluded.relative_path,
                  file_modified_at = excluded.file_modified_at,
                  indexed_at = excluded.indexed_at,
-                 content_fingerprint = excluded.content_fingerprint",
+                 content_fingerprint = excluded.content_fingerprint,
+                 fts_rowid = excluded.fts_rowid",
             params![
                 &note.id,
                 note.title.as_deref(),
@@ -944,6 +971,7 @@ impl IndexDatabase {
                 indexed_at.timestamp_micros(),
                 note.created_at.map(|dt| dt.timestamp_micros()),
                 note.content_fingerprint(),
+                fts_rowid,
             ],
         )
         .context("failed to upsert notes row")?;
@@ -969,16 +997,6 @@ impl IndexDatabase {
             )
             .context("failed to insert metadata date row")?;
         }
-
-        tx.execute("DELETE FROM notes_fts WHERE id = ?1", [&note.id])
-            .context("failed to remove stale FTS row")?;
-        let fts_content = format_content_for_fts(note);
-        let fts_metadata = format_metadata_for_fts(note, &extraction.metadata);
-        tx.execute(
-            "INSERT INTO notes_fts (id, content, metadata) VALUES (?1, ?2, ?3)",
-            params![&note.id, fts_content, fts_metadata],
-        )
-        .context("failed to insert FTS row")?;
 
         tx.execute("DELETE FROM note_links WHERE source_id = ?1", [&note.id])
             .context("failed to clear existing note links")?;
@@ -1273,8 +1291,17 @@ impl IndexDatabase {
     /// Fetch a brief excerpt of the note content for preview purposes.
     pub fn note_excerpt(&self, note_id: &str, limit: usize) -> Result<Option<String>> {
         let conn = self.connection()?;
-        let mut stmt = conn.prepare("SELECT content FROM notes_fts WHERE id = ?1")?;
-        let content: Option<String> = stmt.query_row([note_id], |row| row.get(0)).optional()?;
+        let content: Option<String> = conn
+            .query_row(
+                "SELECT COALESCE(
+                (SELECT content FROM notes_fts WHERE rowid = n.fts_rowid AND id = n.id),
+                (SELECT content FROM notes_fts WHERE id = n.id)
+             ) FROM notes n WHERE n.id = ?1",
+                [note_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
 
         let excerpt = content.map(|text| {
             if text.len() > limit {
@@ -1299,16 +1326,35 @@ fn init_connection(conn: &mut Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Bring the database at `path` to [`INDEX_SCHEMA_VERSION`] without replacing
-/// the file.
-///
-/// The daemon, CLI, and MCP server share this file. A process whose
-/// connections still point at a replaced file writes where no one reads, so
-/// an older schema is rebuilt in place. One `BEGIN IMMEDIATE` transaction
-/// drops every table and creates the current ones. Concurrent openers wait
-/// for that write lock, read the version again, and find the work done. A
-/// current schema takes no write lock at all.
-fn initialise_schema(path: &Path) -> Result<()> {
+fn remove_fts_row(conn: &Connection, note_id: &str) -> Result<()> {
+    let key: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT fts_rowid FROM notes WHERE id = ?1",
+            [note_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // A daemon started before the upgrade can still insert or move FTS rows.
+    match key {
+        None => return Ok(()),
+        Some(Some(rowid))
+            if conn.execute(
+                "DELETE FROM notes_fts WHERE rowid = ?1 AND id = ?2",
+                params![rowid, note_id],
+            )? > 0 =>
+        {
+            return Ok(());
+        }
+        _ => {}
+    }
+    conn.execute("DELETE FROM notes_fts WHERE id = ?1", [note_id])
+        .context("failed to remove stale full-text entry")?;
+    Ok(())
+}
+
+/// Keep the same file so other open connections see the upgrade. Recheck
+/// the version under the write lock in case another opener finished it.
+fn initialise_schema(path: &Path, access: SchemaAccess) -> Result<()> {
     let mut conn = Connection::open(path).context("failed to open database file")?;
     conn.busy_timeout(BUSY_TIMEOUT)
         .context("failed to set SQLite busy timeout")?;
@@ -1330,6 +1376,27 @@ fn initialise_schema(path: &Path) -> Result<()> {
         return Ok(());
     }
 
+    if stored == 7 {
+        tx.execute_batch(
+            "ALTER TABLE notes ADD COLUMN fts_rowid INTEGER;
+             UPDATE notes SET fts_rowid = f.rowid FROM notes_fts AS f WHERE notes.id = f.id;",
+        )
+        .context("failed to map existing full-text rows")?;
+        tx.pragma_update(None, "user_version", INDEX_SCHEMA_VERSION)?;
+        return tx.commit().context("failed to commit full-text upgrade");
+    }
+    if access == SchemaAccess::Client
+        && (stored != 0
+            || tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?)
+    {
+        bail!(
+            "index schema {stored} requires a rebuild. Restart the indexer with 'arrowhead index restart'"
+        );
+    }
     let dropped = drop_tables(&tx)?;
     if dropped > 0 {
         info!(
@@ -1409,7 +1476,8 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
             file_modified_at INTEGER NOT NULL,
             indexed_at INTEGER NOT NULL,
             created_at INTEGER,
-            content_fingerprint TEXT NOT NULL
+            content_fingerprint TEXT NOT NULL,
+            fts_rowid INTEGER
         );
 
         CREATE INDEX IF NOT EXISTS idx_notes_relative_path ON notes(relative_path);
@@ -2376,6 +2444,74 @@ mod tests {
              PRAGMA user_version = 6;",
         )
         .expect("write schema 6 index");
+    }
+
+    #[test]
+    fn client_cannot_rebuild_an_incompatible_vector_index() -> Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("index.db");
+        write_schema_6_index(&path);
+        let err = IndexDatabase::open_for_client(&path).unwrap_err();
+        assert!(format!("{err:#}").contains("arrowhead index restart"));
+        let conn = Connection::open(&path)?;
+        assert_eq!(stored_version(&conn), 6);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM note_embeddings", [], |row| row
+                .get::<_, i64>(0))?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn upgrading_full_text_keys_preserves_vectors_and_handles_an_older_writer() -> Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("index.db");
+        write_schema_6_index(&path);
+        let old = Connection::open(&path)?;
+        old.execute_batch(
+            "ALTER TABLE notes ADD COLUMN content_fingerprint TEXT NOT NULL DEFAULT '';
+             UPDATE notes_fts SET rowid = 41 WHERE id = 'legacy';",
+        )?;
+        apply_migrations(&old)?;
+        old.pragma_update(None, "user_version", 7)?;
+        let vector = || {
+            old.query_row(
+            "SELECT vector FROM note_embeddings WHERE note_id = 'legacy' AND model = 'old-model'",
+            [], |row| row.get::<_,Vec<u8>>(0)
+        )
+        };
+        let before = vector()?;
+        let db = IndexDatabase::open_for_client(&path)?;
+        assert_eq!(vector()?, before);
+        let key: i64 = old.query_row(
+            "SELECT fts_rowid FROM notes WHERE id = 'legacy'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(key, 41);
+        write_note(&db, "other");
+        old.execute_batch(
+            "DELETE FROM notes_fts;
+             INSERT INTO notes_fts (rowid, id, content, metadata) VALUES
+                 (41, 'other', 'sibling', ''), (70, 'legacy', 'changed', '');
+             VACUUM;",
+        )?;
+        let db = IndexDatabase::open(&path)?;
+        assert_eq!(db.note_excerpt("legacy", 99)?.as_deref(), Some("changed"));
+        write_note(&db, "legacy");
+        assert!(db.matching_note_ids("changed")?.is_empty());
+        assert!(db.matching_note_ids("text")?.contains("legacy"));
+        assert!(db.remove_note("legacy")?);
+        assert_eq!(db.note_excerpt("legacy", 99)?, None);
+        assert_eq!(db.note_excerpt("other", 99)?.as_deref(), Some("sibling"));
+        assert!(db.remove_note("other")?);
+        assert_eq!(
+            old.query_row("SELECT COUNT(*) FROM notes_fts", [], |row| row
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
     }
 
     #[test]

@@ -81,7 +81,7 @@ pub async fn run(ctx: &CommandContext, command: &GraphCommand) -> Result<()> {
     let vault = Arc::new(Vault::new(VaultConfig::new(vault_path))?);
     vault.ensure_arrowhead_dirs()?;
     let db_path = vault.paths().arrowhead_dir.join("index.db");
-    let database = Arc::new(IndexDatabase::open(&db_path)?);
+    let database = Arc::new(IndexDatabase::open_for_client(&db_path)?);
     let service = GraphService::new(Arc::clone(&database));
 
     match resolve_action(&command.action)? {
